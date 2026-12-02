@@ -1,8 +1,4 @@
-# Phase 2 · Staging（已驗證的四個切片）
-
-> 本檔是 **現況收斂**：Phase 2 到目前為止「實際在跑什麼、怎麼跑、判據是什麼、還有哪些限制」。
-> 設計理由與決策過程見 [`../../docs/design/phase2-staging.md`](../../docs/design/phase2-staging.md)；
-> 逐項驗收記錄見 [`VERIFICATION.md`](VERIFICATION.md)。
+# Phase 2 · Staging（
 
 ## 1. 定位
 
@@ -28,9 +24,6 @@ Phase 2 · phase2-staging ──────────────────
                             Registry: <model> / <version> + 證據摘要
 ```
 
-**Phase 2 不再設第二道人工門**（理由見 [`phase2-staging.md`](../../docs/design/phase2-staging.md) §10.1）：
-Phase 1 尾端的 approval 就是推進授權。
-
 ## 2. 檔案
 
 | 檔案 | 用途 |
@@ -43,9 +36,8 @@ Phase 1 尾端的 approval 就是推進授權。
 | `rbac-staging.yaml` | `ai-staging` ns + Role/RoleBinding（含 rolebindings 寫入權） |
 | `register-model-task.yaml` | 切片 D：寫回 Registry，不可用時降級 shadow |
 | `verify-handoff-task.yaml` | **交接校驗**：取回 Phase 1 的 `handoff.json`，比對 model / run-id / gate / approval |
-| L1 契約測試 | 已移到 `local-validation/`（三個 Task；不在 repo） |
 
-## 3. 怎麼跑
+## 3. 運行
 
 ```bash
 cd pipeline/50-phase2-staging
@@ -62,10 +54,10 @@ oc apply -f ../60-model-eval/benchmark-guidellm-task.yaml
 oc apply -f ../70-garak-security/check-evalhub-token-task.yaml
 oc apply -f phase2-staging-pipeline.yaml
 
-# 每次跑前（跨日必做）
+# 每日執行
 ./scripts/refresh-evalhub-token.sh
 
-# 跑
+# 運行
 oc create -f pipelinerun.yaml
 ```
 
@@ -81,23 +73,23 @@ oc create -f pipelinerun.yaml
 | `access-role` | `modelops-model-viewer` | 只讀模型/Service/Pod 狀態；**不用內建 `view`** |
 | `run-benchmark` / `benchmark-required` | `true` / `false` | 非阻斷：數字照記，不當門檻 |
 | `bench-timeout-minutes` | `20` | 首次要含 adapter 鏡像冷拉（實測 7.4GB / 4 分鐘） |
-| `model-version` | 空 = PipelineRun 名 | 填 `v1` 就固定一個語意化版本（重跑=更新那一筆） |
+| `model-version` | 空 = PipelineRun 名 | 填 `v1` 就固定一個語意化版本 |
 | `registry-url` | `https://user-registry-rest.apps.<cluster>` | **必須走 Route**：直連 ClusterIP 會被 NetworkPolicy 丟包 |
-| `registry-required` | `false` | `true` = 寫不進 Registry 就讓 run 失敗 |
+| `registry-required` | `false` | `true` 寫不進 Registry 就讓 run 失敗 |
 | `phase1-run-id` | 空 | `verify-handoff` 據此去 S3 取 `handoff.json` |
-| `handoff-required` | `false` | `true` = 沒有交接檔或校驗不過就**不准進 staging**（正式環境建議開） |
-| `require-human-approver` | `false` | `true` = 審批人不能是 `auto-approve`（測試捷徑的 decision 也是 approved） |
+| `handoff-required` | `false` | `true` 沒有交接檔或校驗不過就**不准進 staging**（正式環境建議開） |
+| `require-human-approver` | `false` | `true` 審批人不能是 `auto-approve`（測試捷徑的 decision 也是 approved） |
 | `gate-result` / `approval-decision` | 空 | 僅在**沒有交接檔**時當 fallback；正常由 `verify-handoff` 從 `handoff.json` 帶入 |
 
 ## 5. 驗收判據（每項都有實測記錄）
 
-| 切片 | 判據 | 實測 |
-|---|---|---|
-| 交接 | `handoff-verified=true`；`gate/approval` 取自 handoff 而非手抄 | ✅/待跑（`handoff-required=false` 時允許無據） |
-| A 部署 | `LLMInferenceService Ready=True`；run 結束後**仍在** | ✅ `cleanup.status=skipped` |
-| B 授權 | `access-grants=2`；被授權者 `get/list llminferenceservices=yes`、`pods --subresource=log=no`、`secrets=no` | ✅ 2026-11-19 |
-| C 評測 | `benchmark.state=completed`、`tps>0`、`endpoint-source=pipeline`、`source=workspace` | ✅ tps≈144、ttft≈27ms |
-| D 註冊 | `registry-status=registered/updated`；`gate_result`/`approval_decision` 有值 | ✅ `id=3`、`v1`、`status=updated` |
+| 切片 | 判據 |
+|---|---|
+| 交接 | `handoff-verified=true`；`gate/approval` 取自 handoff 而非手抄 |
+| A 部署 | `LLMInferenceService Ready=True`；run 結束後**仍在** |
+| B 授權 | `access-grants=2`；被授權者 `get/list llminferenceservices=yes`、`pods --subresource=log=no`、`secrets=no` |
+| C 評測 | `benchmark.state=completed`、`tps>0`、`endpoint-source=pipeline`、`source=workspace` |
+| D 註冊 | `registry-status=registered/updated`；`gate_result`/`approval_decision` 有值 |
 
 ## 6. 證據落地
 
@@ -107,7 +99,7 @@ oc create -f pipelinerun.yaml
 | `registry-record.json` | 同上 | 註冊結果（含 `status`、`model_id`、`phase1_run_id`、benchmark 摘要） |
 | Registry 條目 | `user-registry` | model + version，`description` 帶 `[staging] run_id=… gate=… approval=… tps=… benchmark_uri=…` |
 
-## 7. 已知限制（都是平台能力，不是流程缺陷）
+## 7. 已知限制
 
 | 限制 | 影響 | 目前做法 |
 |---|---|---|
@@ -116,30 +108,15 @@ oc create -f pipelinerun.yaml
 | `PUT` 不支援（405），**`PATCH` 可用** | 更新採 merge，version id 不變 | 已在 `register-model` 實作；PATCH 失敗則記 `unchanged` 且不失敗 |
 | **用 `v1` 會覆寫歷史** | Registry 只看得到「最新一次 run」的數字；歷次演變只在 S3 bundle | 需要「每 run 一筆」就把 `model-version` 留空（用 run-id） |
 | 明文橋 | 評測/紅隊都走明文入口 | `endpoint_kind=sandbox-plain-bridge` 已標記為過渡；Phase 3 前應換受信憑證 |
-| `ai-staging` 無 NetworkPolicy | 橋對整個叢集可達 | 你目前選擇不加（複雜度考量）；風險已記錄 |
-| 無 GPU advisor | 資源規格全由人填 | 見 §8 |
+| 無 GPU 判斷 | 資源規格全由人填 |  |
 
-## 8. 未做的部分（刻意）
-
-| 項目 | 狀態 | 理由 |
-|---|---|---|
-| GPU advisor `admit` | 未做 | 現階段模型是 `simulated`（0 GPU），沒有准入問題；等切真模型時再加 |
-| GPU advisor `rightsize` | 未做 | 需要真 GPU 的 benchmark 數據才有意義（本階段數字來自模擬器） |
-| #11 授權到 Dashboard 群組 | 部分 | 目前只給 RoleBinding；RHOAI Dashboard 的群組可見性未接 |
-| MaaS 對外（Phase 3） | 未做 | 屬 Phase 3：`MaaSModelRef` + AuthPolicy + Subscription |
-| Registry `state=ARCHIVED` | 未做 | 需要 PATCH 改 `state`；等有「下架」需求再做 |
-
-## 9. 與其他階段的接口
+## 8. 與其他階段的接口
 
 | 接口 | 方向 | 內容 |
 |---|---|---|
 | `handoff.json`（`s3://…/runs/<model>/<phase1-run>/`） | Phase 1 → Phase 2 | Phase 1 尾端自動產出；Phase 2 的 `verify-handoff` 取回並校驗（**已消除人工抄寫**） |
 | `handoff-verified.json` | Phase 2 內 | 校驗結果落審計包；bundle 的 `handoff` 段可查 |
-| `deploy-model.results.model-url` | Phase 2 內 | benchmark 直接吃它（`endpoint-source=pipeline`） |
+| `deploy-model.results.model-url` | Phase 2 內 | benchmark 直接基於它（`endpoint-source=pipeline`） |
 | `benchmark.json` | Phase 2 內 | register 與 bundle 都從 workspace 讀，不依賴 Task results |
 | Registry 條目 | Phase 2 → Phase 3 | Phase 3 以 `<model>/<version>` 為準做對外發佈 |
 
-## 10. L1 契約測試（維護者本機）
-
-三個 Task 的 L1 契約測試已移到 `local-validation/`，不在 repo。
-用戶流程請直接套用 Task/Pipeline，並用叢集 run 驗證。

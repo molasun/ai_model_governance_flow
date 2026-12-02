@@ -59,11 +59,13 @@ NeMo server 會忽略 `config_id`（body／query／header 都驗過），所以�
 | output rail | `self check output` | 洩漏、不當回覆、政策違規 |
 | deterministic output | `actions.py` regex | email／電話／API key／private key |
 
-## 3. 流程與判據
+## 3. 流程與快速驗證
 
 ```text
 deploy-guardrails ──► verify-guardrails ──► (finally) upload-run-bundle(stage=guardrails)
 ```
+
+完整實測與審計缺口見 [`VERIFICATION.md`](VERIFICATION.md)。
 
 | 步驟 | 判據 |
 |---|---|

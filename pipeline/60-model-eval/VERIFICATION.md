@@ -2,7 +2,7 @@
 
 ## 1. 判定契約
 
-| state | 意義 | `benchmark-required=false`（預設） | `=true` |
+| state | 意義 | `benchmark-required=false` | `benchmark-required=true` |
 |---|---|---|---|
 | `completed` | job 完成，已取指標 | exit 0 | exit 0 |
 | `failed` | EvalHub 回報 job 失敗 | exit 0（WARN） | **exit 1** |
@@ -10,12 +10,12 @@
 | `timeout` | 輪詢超過 `timeout-minutes` | exit 0（WARN） | **exit 1** |
 | `error` | 提交失敗／取不到 token／缺參數／取不到端點 | exit 0（WARN） | **exit 1** |
 
-不論哪種 state，都必須產出：
+產出物：
 1. `$(results.state)`、`$(results.job-id)`、三個指標、`$(results.report-uri)`
 2. workspace 內的 `benchmark.json`（含 `reason` 說明失敗原因）
 3. 若 S3 可用：`benchmarks/<model>/<run-id>/benchmark.json` + `evalhub-job.json`
 
-## 2. L2：叢集端到端
+## 2. 集群端到端
 
 ### 2.0 前置：只部署 KServe
 
@@ -70,17 +70,14 @@ oc get llminferenceservice opt-125m-sim -n ai-sandbox \
   -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}{"\n"}'
 ```
 
-記下 `deploy-model` 日誌裡的三行輸出（`對外 url` / `叢集內 url` / `MaaS 註冊=false`），
-`叢集內 url` 就是評測要打的位置（本叢集為 `https://opt-125m-sim-kserve-workload-svc.ai-sandbox.svc.cluster.local:8000`）。
-
 ### 2.1 驗證端點協議
 
 ```bash
-# 服務是 http 還是 https？看 appProtocol 最準
+# 服務是 http 還是 https
 oc get svc opt-125m-sim-kserve-workload-svc -n ai-sandbox \
   -o jsonpath='{.spec.ports}{"\n"}'
 
-# 集群內實打（畚箕解析不到 *.svc.cluster.local）
+# 集群內訪問
 oc run curl-v -n ai-sandbox --rm -i --restart=Never --image=curlimages/curl -- \
   curl -sk -o /dev/null -w '%{http_code}\n' \
   https://opt-125m-sim-kserve-workload-svc:8000/v1/models
@@ -96,7 +93,7 @@ oc get evalhub evalhub -n evalhub -o jsonpath='{.spec.providers}{"\n"}'   # 需�
 oc create secret generic evalhub-token -n modelops-pipelines \
   --from-literal=token="$(oc whoami -t)" --dry-run=client -o yaml | oc apply -f -
 
-# 連通性（必須在集群內測）
+# 集群內測連通性
 oc run curl-t -n modelops-pipelines --rm -i --restart=Never --image=curlimages/curl -- \
   curl -sk -o /dev/null -w '%{http_code}\n' \
   https://evalhub.evalhub.svc.cluster.local:8443/api/v1/evaluations/providers \
@@ -113,8 +110,6 @@ oc apply -f benchmark-guidellm-task.yaml -f model-eval-pipeline.yaml
 
 ### 2.4 確認實際運行狀況
 
-adapter 只在階段轉換打日誌，`Setup complete, starting benchmarks...` 之後靜默是正常的。
-用這三個訊號判斷，**任兩個同時成立即可視為在跑**：
 
 ```bash
 # ① 請求量是否在長（最可靠）：比較 10 秒前後的 sidecar 代理日誌行數
@@ -132,7 +127,7 @@ oc top pod -n ai-sandbox | grep opt-125m-sim
 #    running_evaluation = 壓測進行中（正常）；updated_at 不變也是正常，adapter 只更新事件不改資源
 ```
 
-把上面三件事變成持續輸出，用 `eval-watch-progress.sh`：
+使用腳本觀察 `eval-watch-progress.sh`：
 
 ```bash
 cd /mnt/d/demo_project/ai_model_governance_flow
@@ -215,6 +210,6 @@ oc run mc-e -n minio-dev --rm -it --restart=Never --image=quay.io/rhtw/tools:1.2
 | `insecure-tls=true` 預設 | 關閉憑證驗證 | 內網/自簽 Route 的取捨；嚴格環境設 `false` |
 | token 需使用者 OAuth | SA token 可能 401 | 建議由 Secret 注入；長期應改用 EvalHub 的服務帳號機制 |
 | 未做併發/限流 | 多個 eval 同時跑會一起壓同一個模型，數字不可信 | **同一模型一次只跑一個 job**；取消方式見 §4.9 |
-| 底層 job 不隨 Task 消失 | 舊 job 會持續發請求、污染日誌與指標 | 新版逾時會自動 `DELETE /jobs/{id}`；舊 run 需手動取消（實測 2026-11-06 同模型有 4 個 job 在跑） |
+| 底層 job 不隨 Task 消失 | 舊 job 會持續發請求、污染日誌與指標 | 逾時會自動 `DELETE /jobs/{id}`；舊 run 需手動取消（實測 2026-11-06 同模型有 4 個 job 在跑） |
 | 需要模型「正在跑」 | Phase 1 預設 teardown 後就沒有端點 | 評測時用 `run-teardown=false`，或對 staging（切片 A）評測 |
 | `timeout-minutes` 未與 job 實際時長對齊 | 太小的話一律 timeout（非阻斷，只損失數字） | 建議 ≥ 負載時長 × 2 |
