@@ -273,7 +273,7 @@ oc get lokistack usage -n redhat-ods-monitoring \
 oc get pods -n redhat-ods-monitoring -l app.kubernetes.io/instance=usage   # usage-<component>
 ```
 
-### 3. 鏈路檢查（比「資源存在」更進一步）
+### 3. 鏈路檢查
 
 LokiStack `Ready=True` **不代表會有資料**。依序確認四個節點：
 
@@ -295,7 +295,7 @@ oc run probe-metrics -n redhat-ods-monitoring --rm -i --restart=Never \
     | grep -E 'receiver_accepted_log_records|exporter_sent_log_records|send_failed_log_records'"
 ```
 
-實測基線（2026-10-28，發送 1 次模型請求後）：
+實測：
 
 ```
 otelcol_receiver_accepted_log_records{receiver="otlp",transport="grpc"} 1
@@ -305,10 +305,10 @@ otelcol_exporter_sent_log_records{exporter="otlp_http/loki",server_address="usag
 - `accepted` 應等於你發出的請求數；`sent` 與它相同 = **已成功寫入 Loki**
 - `send_failed_log_records > 0` = 收到了但送不出去（查 exporter endpoint / token）
 
-### 3.1 查 Loki 內的資料（唯一實測可用的方式）
+### 3.1 查 Loki 內的資料
 
 **寫入走 gateway，查詢走 tenancy-proxy** —— 這是兩條不同的路徑，混用必然失敗。
-查詢端點可由 Perses 的 datasource 反查（權威來源）：
+查詢端點可由 Perses 的 datasource 反查：
 
 ```bash
 oc get persesdatasource usage-logs-multi-tenancy -n redhat-ods-monitoring -o yaml
@@ -317,7 +317,7 @@ oc get persesdatasource usage-logs-multi-tenancy -n redhat-ods-monitoring -o yam
 #   client.kubernetesAuth.enable: true   ← 用使用者的 K8s token 認證
 ```
 
-實測可用的查詢（**必須帶 `start` / `end`**，否則預設只查最近 1 小時）：
+可用的查詢（**必須帶 `start` / `end`**，否則預設只查最近 1 小時）：
 
 ```bash
 oc port-forward -n redhat-ods-monitoring svc/usage-logs-tenancy-proxy 18443:8443 >/tmp/pf.log 2>&1 &
@@ -336,7 +336,7 @@ kill $PF 2>/dev/null
 
 實測回應：`HTTP 200`、`{"status":"success","data":{"resultType":"streams","result":[...]}}`。
 
-四個實測陷阱：
+已知陷阱：
 
 | 陷阱 | 正確做法 |
 |---|---|
@@ -345,7 +345,7 @@ kill $PF 2>/dev/null
 | **不帶 `start`/`end`** | 預設時間窗只有 1 小時；沒有近期流量就會是空結果（不是「沒資料」） |
 | **用 `http://` 或連 gateway/querier** | 查詢端只走 `usage-logs-tenancy-proxy:8443`（HTTPS）。`usage-gateway-http:8080` 是**寫入**路徑，`usage-querier-http:3100` 是 Loki 內部元件 |
 
-### 3.2 日誌內含的維度（實測）
+### 3.2 日誌內含的維度
 
 `{model=~".+"}` 的回應（節錄）：
 
@@ -366,14 +366,6 @@ kill $PF 2>/dev/null
 > 注意：被限流（429）的請求**也會**留下日誌，但 `tokens_*` 為 0。
 > 對帳時務必用 `response_code` 過濾，否則會把失敗請求算進用量。
 
-> ⚠️ **不要用 `grep push` 判斷有沒有資料**（本文件舊版與早期腳本提示都這樣寫，是錯的）：
-> Loki 在預設 `info` 日誌等級下**不會記錄每一次 push**，所以 `distributor` 的 log 沒有 `push` 字樣
-> **不代表沒有資料流入**。可靠驗證只有兩種：④ 的計數器、或 3.1 的 Loki 查詢。
->
-> 另外 Loki 的 Pod **有兩個容器**（`loki` + `kube-rbac-proxy`），
-> 用 `oc logs -l ...` 一定要加 `-c`，否則會報「container name must be specified」。
-> 實測 label：`app.kubernetes.io/instance=usage` + `app.kubernetes.io/component=distributor|ingester|...`。
-
 判讀：
 
 | 現象 | 卡在哪 | 處理 |
@@ -382,9 +374,6 @@ kill $PF 2>/dev/null
 | ① true 但 ② 缺 | operator 還沒 reconcile | 看 `oc get configs.maas.opendatahub.io default -o yaml \| sed -n '/status:/,$p'` |
 | ②③ 都在但 ④ 空 | 沒有流量／collector 連不到 Loki | 發一次模型請求；再看 ③ 是否 `connection refused`／`403` |
 | ④ 有資料但儀表板空 | Perses/查詢層 | `oc get persesdashboard -n redhat-ods-monitoring \| grep usage-logs` |
-
-> ⚠️ 先前「加 namespace 標籤 + 自建 Loki RBAC」的推測**不需要**：guide 沒有這步，
-> operator 會自建 collector 與 tenancy proxy 處理寫入與隔離。先照上表驗證，真的出現 403 再處理。
 
 ### 4. 端到端（有業務請求才算真正可用）
 
@@ -409,7 +398,7 @@ oc run probe-loki -n redhat-ods-monitoring --rm -i --restart=Never \
 
 ### 5. Limitador Redis（`--with-limitador-redis`）
 
-腳本 Step 7 已自動做「重啟前後 DBSIZE 比對」；手動版：
+手動版：
 
 ```bash
 oc exec -n redis-limitador deploy/redis -- redis-cli DBSIZE        # 先發幾個請求讓它 > 0
@@ -417,25 +406,6 @@ oc delete pod -n kuadrant-system -l app=limitador
 oc wait --for=condition=ready pod -n kuadrant-system -l app=limitador --timeout=60s
 oc exec -n redis-limitador deploy/redis -- redis-cli DBSIZE        # 與重啟前相同 = 計數存活
 ```
-
-## 要不要裝 Cluster Logging Operator？（不需要）
-
-| 常見誤解 | 事實 |
-|---|---|
-| `tenants.mode: openshift-logging` 需要 CLO | **不需要**。tenant 由 loki-operator 依 namespace 標籤推導；認證授權是 LokiStack gateway 的 `TokenReview` + `SubjectAccessReview` |
-| 沒有 CLO 就沒有寫入權限 | 寫入由 MaaS operator 建立的 OTel Collector / tenancy proxy 負責；guide 也沒有任何「加 ns 標籤」或「建 RBAC」的步驟 |
-| 裝 CLO 比較完整 | 會多一組 collector DaemonSet 收全叢集日誌 + `ClusterLogging` 管理面，與「只要 MaaS 用量日誌」的目標衝突 |
-
-> 若真的看到 `403`，再回頭檢查 `loki.grafana.com/logs` 的 `get/create` RBAC；**不要預先加 namespace 標籤**。
-
-### 與 guide 的實作差異（本專案刻意調整）
-
-| 項目 | guide | 本專案 | 原因 |
-|---|---|---|---|
-| `storageClassName` | 硬寫 `gp3-csi`，非 AWS 須人工改 | `lokistack.yaml.tmpl` + 預設叢集 SC（`--storage-class` 覆寫） | 換叢集不會失敗；實測 CRD 必填 |
-| MinIO | 在 `redhat-ods-monitoring` 另建一套 | 預設沿用 `module/00-minio`（`minio-dev`） | 不重複養第二套 S3；`--minio-source dedicated` 可回到 guide 做法 |
-| 四個開關（DSCI / telemetry / usageLogging / Redis） | 手動 `oc patch` | `--with-dsci-monitoring` / `--with-telemetry` / `--with-usage-logging` / `--with-limitador-redis` | 一鍵、可重跑、會等 reconcile |
-| 驗證 | 逐項 `oc get` | Step 8 表格 + 鏈路判讀表 | 避免「全綠但沒資料」 |
 
 ## 注意事項
 
