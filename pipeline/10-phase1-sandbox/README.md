@@ -1,21 +1,18 @@
-# M1 — Phase 1 Sandbox 最小閉環（simulated）
-
-> 目標：用 CPU 模擬器（無需 GPU）跑通「**解析模型 → 部署 → 拆除**」的 Task 鏈路。
-> 不做掃描（Gate1/Gate2 留 M2），不做治理（授權/訂閱留 M3）。
+# M1 — Phase 1 Sandbox 最小閉環
 
 ## 流程
 
 ```
 resolve-model ──▶ deploy-model ──▶ teardown
    解析定義          LLMInferenceService    回收資源
-   輸出 name/ns      + MaaSModelRef
+   輸出 name/ns      + MaaSModelRef（opt-in）
 ```
 
 | Task | 職責 | 對應原版 ModelOps |
 |---|---|---|
 | `resolve-model` | 從模型定義解析 name / mode / namespace，輸出 taskResults | `resolve-model` |
-| `deploy-model` | 部署 LLMInferenceService + MaaSModelRef，等 Ready | `deploy-model` |
-| `teardown` | 刪除 MaaSModelRef → LLMInferenceService，等 finalizer | `teardown` |
+| `deploy-model` | 部署 LLMInferenceService；預設不建 MaaSModelRef，`create-maasmodelref=true` 才建 | `deploy-model` |
+| `teardown` | 刪除 MaaSModelRef（若存在）→ LLMInferenceService，等 finalizer | `teardown` |
 
 ## 資源
 
@@ -51,7 +48,7 @@ oc get task.tekton.dev,pipeline.tekton.dev -n modelops-pipelines
 oc get namespace ai-sandbox
 ```
 
-### Step 2：先跑「停在部署後」觀察（建議第一次這樣跑）
+### Step 2：先跑「停在部署後」觀察
 
 把 `run-teardown` 設為 `false`，這樣 Pipeline 跑完部署就停，方便確認模型真的起來：
 
@@ -65,7 +62,7 @@ metadata:
 spec:
   pipelineRef:
     name: phase1-sandbox
-  # ⚠️ 必須用 taskRunTemplate（頂層 serviceAccountName 在 Tekton v1 已 deprecated，可能被忽略）
+  # ⚠️ 必須用 taskRunTemplate
   taskRunTemplate:
     serviceAccountName: pipeline-runner
   workspaces:
@@ -78,7 +75,7 @@ spec:
 EOF
 ```
 
-觀察：
+驗證：
 
 ```bash
 # PipelineRun 狀態
@@ -86,8 +83,10 @@ oc get pipelinerun.tekton.dev -n modelops-pipelines
 
 # 模型是否真的部署
 oc get llminferenceservice -n ai-sandbox
-oc get maasmodelref -n ai-sandbox
 oc get pods -n ai-sandbox
+
+# 只有在 create-maasmodelref=true 時才會有
+oc get maasmodelref -n ai-sandbox
 
 # 部署 Task 的結果（url）
 oc get pipelinerun.tekton.dev -n modelops-pipelines \
@@ -98,11 +97,12 @@ oc get pipelinerun.tekton.dev -n modelops-pipelines \
 1. `resolve-model` 成功且 taskResults 有 `model-name=opt-125m-sim`、`model-namespace=ai-sandbox`
 2. `deploy-model` 成功，`LLMInferenceService/opt-125m-sim` 的 `Ready=True`
 3. `ai-sandbox` 內有 simulator Pod `Running`
+4. 預設 `MaaSModelRef` 不存在；若本次明確設定 `create-maasmodelref=true`，則應存在（可能仍為 Pending）
 
-### Step 3：跑完整閉環（含拆除）
+
+### Step 3：跑完整閉環
 
 ```bash
-# ⚠️ 用 oc create（pipelinerun.yaml 是 generateName，apply 會報 resource name may not be empty）
 oc create -f pipelinerun.yaml     # run-teardown=true
 oc get pipelinerun.tekton.dev -n modelops-pipelines
 ```
@@ -110,7 +110,7 @@ oc get pipelinerun.tekton.dev -n modelops-pipelines
 **通過判據**：
 1. PipelineRun `Succeeded=True`
 2. 三個 Task 全綠（`resolve-model` / `deploy-model` / `teardown`）
-3. 跑完後 `ai-sandbox` 內**沒有**殘留的 LLMInferenceService / MaaSModelRef
+3. 跑完後 `ai-sandbox` 內**沒有**殘留的 LLMInferenceService；若先前 opt-in 建過 `MaaSModelRef`，也必須被 teardown 清除
 
 ```bash
 oc get llminferenceservice,maasmodelref -n ai-sandbox
@@ -129,17 +129,9 @@ oc get llminferenceservice,maasmodelref -n ai-sandbox
 | `teardown` 逾時 | finalizer 卡住 | `oc get llminferenceservice -n ai-sandbox -o yaml \| grep -A3 finalizers` |
 | `oc get pipeline` 查不到 | Tekton 與 Kubeflow 短名撞車 | 用 `pipeline.tekton.dev` / `task.tekton.dev` / `pipelinerun.tekton.dev` |
 
-## 與 M2 的界線
-
-M1 **不做**的事（刻意留給後續）：
-- **合規/CVE 掃描**（Gate1）→ M2
-- **garak 紅隊掃描**（Gate2）→ M2/M3
-- **治理**（MaaSAuthPolicy / MaaSSubscription）→ M3
-- **呼叫 `install_model.sh`** → M2 改為 workspace 掛 repo 後接入（屆時 Task 的 params/results 契約不變）
-
 ## 設計說明：為什麼用 ConfigMap 當模型定義來源
 
-M1 沒有 git/S3 resolver，用 ConfigMap 模擬「模型定義倉庫」。`resolve-model` 以 **workspace**
+Pipeline 開發階段沒有 git/S3 resolver，用 ConfigMap 模擬「模型定義倉庫」。`resolve-model` 以 **workspace**
 掛載它（而非直接把參數傳給下游），是為了：
 
 1. **換來源不改下游**：日後改成 S3 / git / HTTP，只換 `resolve-model` 的 workspace 實作，

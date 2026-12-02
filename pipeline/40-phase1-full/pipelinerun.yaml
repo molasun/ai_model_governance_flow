@@ -66,7 +66,8 @@ spec:
       value: "v0.7.1 基礎映像未重建；10 個 CRITICAL 上游已有修補"
     - name: waiver-expires
       value: "2026-12-31"
-    # 是否註冊進 MaaS。沙箱階段 false：只建 KServe，評測／紅隊直打 workload Service。
+    # Phase 1 預設 false：只建 KServe，評測／紅隊直打 workload Service；
+    # 只有要驗證 MaaS 治理入口時才改成 true。
     - name: create-maasmodelref
       value: "false"
     # 下游（GATE2）打哪個位址。必須與 create-maasmodelref 一致：
@@ -103,7 +104,7 @@ spec:
     - name: approval-api-url
       value: "" # 留空 = ConfigMap 後端；填 URL = 外部審批 API
     - name: auto-approve
-      value: "true"
+      value: "false"
     # 審計包
     - name: bundle-required
       value: "true"

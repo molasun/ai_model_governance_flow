@@ -1,9 +1,6 @@
 # M2 — GATE 1：合規 + 漏洞掃描
 
-> 目標：把 **GATE 1** 的語義立起來——「**掃描不過就不准部署**」。
-> 掃描結果只落 MinIO S3（**不寫 Model Registry**，Registry 目前定位為模型清單/元數據）。
-
-## 流程（相對 M1 多了 GATE）
+## 流程
 
 ```
 resolve-model ──▶ compliance-scan(GATE1) ──▶ deploy-model ──▶ teardown
@@ -18,21 +15,34 @@ resolve-model ──▶ compliance-scan(GATE1) ──▶ deploy-model ──▶ 
 
 | 層 | 檢查內容 | 工具 | 失敗條件 |
 |---|---|---|---|
-| **① 定義合規** | `owner` 必填、`mode` 合法、`name` 符合 DNS-1123、目標 ns 必須以 `ai-` 開頭 | awk（無額外依賴） | 任一違規 |
+| **① 定義合規** | `owner` 必填、`mode` 合法、`name` 符合 DNS-1123、目標 ns 必須以 `ai-` 開頭 | awk | 任一違規 |
 | **② 鏡像 CVE** | 部署鏡像的 HIGH / CRITICAL 漏洞 | **Trivy** | `critical > max-critical` 或 `high > max-high`，**且沒有有效 waiver** |
 
-> **例外（waiver）優先於「調數字」**：超標時不放寬 `max-critical`，而是提供
-> `waiver-id` / `waiver-approver` / `waiver-reason` / `waiver-expires` 四欄（缺一無效、到期自動失效）。
-> 詳見下方「例外（waiver）模型」。
+### 設計取捨
 
-> **計數基準（`count-fixable-only`，預設 `true`）**：GATE 只算「有修補版本」的漏洞（Trivy `--ignore-unfixed`）。
-> 理由：本階段掃的是外部 simulator 鏡像，常帶一批上游尚未修補的 CRITICAL；若全量計數，
-> `max-critical=0` 會讓任何真實鏡像必然紅，GATE 失去可用性。全量數字仍寫進 `trivy.json` 並印在日誌，
-> 只是不作為放行依據。要回到全量嚴格計數：`count-fixable-only=false`。
+#### 例外優先於「調數字」
 
-> **為何掃「部署鏡像」而非 modelcar**：M1/M2 走 simulated 模式，沒有 modelcar 制品；
-> simulator 鏡像本身是會被部署、暴露攻擊面的實體，掃它同樣能驗證 Trivy 鏈路與 Gate 語義。
-> 等 internal/external 接入真實制品後，只需把 `scan-image` 換成 modelcar。
+- 超標時**不放寬** `max-critical`，而是走 waiver。
+- waiver 需要四個欄位：
+  - `waiver-id`
+  - `waiver-approver`
+  - `waiver-reason`
+  - `waiver-expires`
+- 四欄缺一無效；到期後自動失效。
+- 詳細模型見下方「例外（waiver）模型」。
+
+#### 計數基準：`count-fixable-only`
+
+- 預設 `true`：只計算「有修補版本」的漏洞，也就是 Trivy `--ignore-unfixed`。
+- 若全量計數，`max-critical=0` 會讓任何真實鏡像必然紅，GATE 失去可用性。
+- 全量數字仍會寫進 `trivy.json` 並印在日誌，只是不作為放行依據。
+- 要回到全量嚴格計數：`count-fixable-only=false`。
+
+#### 掃部署鏡像
+
+- 鏡像本身是會被部署、暴露攻擊面的實體。
+- 掃它能驗證 Trivy 鏈路與 Gate 語義。
+- 等 internal／external 接入真實制品後，只需把 `scan-image` 換成 modelcar。
 
 ## 資源
 
@@ -58,9 +68,6 @@ oc get task.tekton.dev compliance-scan -n modelops-pipelines
 oc get pipeline.tekton.dev phase1-sandbox-gated -n modelops-pipelines
 ```
 
-> 前置：M1 的 `resolve-model` / `deploy-model` / `teardown` Task 與 `ai-sandbox` ns 已存在；
-> MinIO（`minio-dev`）需在跑（報告要上傳）。
->
 > ⚠️ 空間：Trivy 漏洞 DB 解壓約 **1GB**。`pipelinerun.yaml` 用 `emptyDir`（吃節點磁碟）；
 > 若改成 PVC/`volumeClaimTemplate`，**至少給 8Gi**，否則會 `no space left on device`。
 
@@ -76,9 +83,6 @@ oc get pipelinerun.tekton.dev -n modelops-pipelines
 2. PipelineRun results 有 `gate-result=passed`、`report-uri=s3://modelops-artifacts/scans/...`
 3. `waiver-applied` 為 `WAIVER-2026-011`（因為 v0.7.1 超標，靠例外放行）或 `none`（未超標）
 4. 模型照常部署成功能推理、最後被拆除
-
-> 想讓「純政策路徑」全綠（不靠例外）：升級 `scan-image` 到上游已重建的版本，然後把
-> `pipelinerun.yaml` 的四個 `waiver-*` 參數清空。
 
 ### Step 3：讓 GATE 失敗（核心驗證）
 
@@ -134,24 +138,32 @@ oc run "$P" -n minio-dev --rm -it --restart=Never --image=quay.io/rhtw/tools:1.2
   'mc alias set m "$E" "$A" "$S" >/dev/null && mc ls -r m/modelops-artifacts/scans/'
 ```
 
-期望看到 `scans/opt-125m-sim/<timestamp>/` 下有 `trivy.json`（全量）、`trivy-gate.json`（GATE 計數基準）、
-`trivy.txt`、`config-violations`、`gate-context.txt`（本次的閾值與 waiver 參數，審計用）。
+**S3 報告檢查清單**
 
-> 另外 `gate-evaluate` 會在 workspace 寫一份 `gate-result`（`passed`/`failed`）。
-> 它不上傳 S3，是給下游 `finally` 讀的：Tekton 的 finally 若引用沒執行過的 Task 的 result
-> 會被跳過，所以 `40-phase1-full` 的審計包改讀檔案。詳見該目錄 README。
+- [ ] `scans/opt-125m-sim/<timestamp>/` 目錄存在
+- [ ] 內含 `trivy.json`：全量掃描結果
+- [ ] 內含 `trivy-gate.json`：GATE 計數基準
+- [ ] 內含 `trivy.txt`：人類可讀摘要
+- [ ] 內含 `config-violations`：定義合規違規
+- [ ] 內含 `gate-context.txt`：本次閾值與 waiver 參數
 
-若 `report-uri` 仍是 `skipped`，看 `upload-report` 日誌：TaskRun 的 workspace 裡有 `mc-alias.log`，
-裡面是 `mc` 的原始錯誤（常見：endpoint 不可達、憑證錯、bucket 權限不足）。
+**`gate-result` 檢查**
+
+- [ ] `gate-evaluate` 在 workspace 寫入 `gate-result`，值為 `passed` 或 `failed`
+- [ ] `gate-result` 不上傳 S3
+- [ ] 下游 `finally` 從 workspace 檔案讀取，不是引用 Task result
+
+**`report-uri=skipped` 排查**
+
+- [ ] 查看 `upload-report` TaskRun 日誌
+- [ ] 在 TaskRun workspace 找 `mc-alias.log`
+- [ ] 檢查 `mc` 原始錯誤：endpoint 不可達、憑證錯誤、bucket 權限不足
 
 ### Step 5：例外（waiver）機制的兩個驗證動作
 
-這兩個動作是「例外模型可用」的證據，建議每次動到 Gate 或 waiver 邏輯後各跑一次。
-兩者都**不需要改 Task**，只改 PipelineRun 的參數。
-
 #### 5.1 驗證「例外會過期」（證明不是永久鬆綁）
 
-把到期日改到**昨天（UTC）**，其餘參數照舊 → Gate 必須擋下：
+把到期日改到**昨天**，其餘參數照舊 → Gate 必須擋下：
 
 ```bash
 oc create -f - <<'EOF'
@@ -189,7 +201,7 @@ spec:
 EOF
 ```
 
-**通過判據**（日誌 + 結果都要對）：
+**通過判據**：
 
 1. `compliance-scan` TaskRun 失敗，`gate-evaluate` 日誌有
    `例外狀態 : 已過期（2026-11-04 < 今天 2026-11-05）`
@@ -203,17 +215,16 @@ oc get pipelinerun -n modelops-pipelines \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.results}{"\n"}{end}' | tail -3
 ```
 
-#### 5.2 驗證「欄位缺一即無效」（30 秒，可選）
+#### 5.2 驗證「欄位缺一即無效」
 
 同上，但刪掉 `waiver-approver`（只留 id/reason/expires）：
 
 **通過判據**：日誌 `例外狀態 : 無效（缺少欄位: waiver-approver）` → `GATE1 FAIL`。
 重點是**不靜默放行**：殘缺的例外不會被當成有效例外。
 
-#### 5.3 回到嚴格路徑（升級映像後）
+#### 5.3 回到嚴格路徑
 
-`ghcr.io/llm-d/llm-d-inference-sim:v0.7.1` 的 10 個 CRITICAL 是「上游已修、映像未重建」。
-等到上游釋出新映像後：
+等到上游釋出修改鏡像：
 
 ```yaml
 # pipelinerun.yaml
@@ -228,9 +239,9 @@ oc get pipelinerun -n modelops-pipelines \
 **通過判據**：
 
 1. 日誌 `例外狀態 : 無例外`、`CRITICAL : 0（上限 0，全量 N）`
-2. `GATE1 PASS（CRITICAL 0/0  HIGH ...）`，且**沒有** `WARN: GATE1 超標` 那三行
+2. `GATE1 PASS（CRITICAL 0/0  HIGH ...）`
 3. PipelineRun results：`waiver-applied=none`
-4. 若仍 FAIL → 映像還沒修完。**不要**把 waiver 加回去當解法，先換映像或找上游
+4. 若仍 FAIL → 鏡像還沒修完
 
 #### 速查
 
@@ -241,10 +252,6 @@ oc get pipelinerun -n modelops-pipelines \
 | 證明欄位缺一無效 | 刪 `waiver-approver` | FAIL | `none` |
 | 證明超標會擋 | 不給 waiver + `max-high=0` | FAIL | `none` |
 | 回到嚴格路徑 | 升級 `scan-image` + 清空 waiver | PASS（無 WARN） | `none` |
-
-> **實測記錄（2026-11-05）**：`v0.7.1` 掃出 CRITICAL 10（全量 10）、HIGH 133（全量 148），
-> 在 `max-critical=0` 下由 `WAIVER-2026-011` 放行，報告落在
-> `s3://modelops-artifacts/scans/opt-125m-sim/<timestamp>/`（5 個檔案，含 `gate-context.txt`）。
 
 ## 失敗排查
 
@@ -258,59 +265,19 @@ oc get pipelinerun -n modelops-pipelines \
 | `GATE1 FAIL: CRITICAL N > 上限 0` | 鏡像含 CRITICAL 漏洞 | 預設只計可修補漏洞（`count-fixable-only=true`）；仍失敗代表**有修補版本**，該升基礎映像。若確認為可接受風險 → 走 waiver（見下節），不要調高 `max-critical` |
 | `GATE1 FAIL: 例外狀態=無效（缺少欄位:...）` / `已過期` | waiver 四欄未齊備或到期 | 補齊 `waiver-id/approver/reason/expires`，`expires` 用 `YYYY-MM-DD` 且晚於今天（UTC） |
 | `GATE1 FAIL: 掃描未成功 → 0 漏洞不可信` | Trivy 沒跑完（DB 下載/磁碟/映像） | 看 `trivy.txt` 與 `scan-error`；`no space left on device` → PVC 加大到 8Gi |
-| `GATE1 PASS（CRITICAL 0/0）` 但明明有漏洞 | 掃描失敗被當成 0（舊行為） | 已修正：`require-scan-success=true` 會擋；確認 `掃描狀態 : ok` |
-| `warning: unsuccessful cred copy: ".docker" ... mkdir /.docker: permission denied` | Tekton 的 credential-init 在 step 啟動前把 `/tekton/creds/.docker` 複製到 `$HOME`，非 root 且 `HOME=/` 時複製失敗 | **可忽略**（叢集內拉映像不受影響）。要消音：Task `spec.stepTemplate` 設 `HOME=$(workspaces.artifacts.path)/home` |
 
-### 例外（waiver）模型 —— 為什麼不放寬 `max-critical`
-
-`ghcr.io/llm-d/llm-d-inference-sim:v0.7.1`（based on redhat 9.7）實測 **CRITICAL 10、HIGH 148（可修補 133）**，
-且這 10 個 CRITICAL **全部有修補版本**——即 Trivy 判定「上游已修、只是這個映像還沒重建」。
-
-「把 `max-critical` 調成 10」能讓 pipeline 綠，但治理上有缺陷：**數字一調就是永久鬆綁、沒有身分/理由/期限、事後查不到誰放行**。
-因此改為**例外（waiver）模型**：閾值維持 `0`（政策不動），超標時靠一組顯式例外參數放行。
-
-| 參數 | 作用 | 規則 |
-|---|---|---|
-| `waiver-id` | 例外單號（對應工單） | 必填，空 = 無例外 |
-| `waiver-approver` | 核准人 | 必填 |
-| `waiver-reason` | 為何無法在期限內修補 | 必填 |
-| `waiver-expires` | 到期日 `YYYY-MM-DD`（UTC） | 必填，格式錯或已過期 → 例外失效 |
-
-判定邏輯（`gate-evaluate`）：
-
-```
-未超標                              → PASS（waiver-applied=none）
-超標 + 四欄齊備 + 未過期            → PASS（waiver-applied=<waiver-id>），日誌 WARN 列出超標項與核准人
-超標 + 無例外                       → FAIL
-超標 + 例外欄位缺漏／格式錯／已過期  → FAIL，並在日誌說明例外為何無效
-```
-
-留下的軌跡：
-- 日誌：`WARN: GATE1 超標但例外生效 → 放行` + 超標項目 + 例外單號/核准人/到期/理由；
-- S3：`gate-context.txt` 記錄本次所有閾值與 waiver 四欄；
-- PipelineRun results：`waiver-applied`（`none` 或單號），可直接 `oc get pipelinerun -o jsonpath`。
-
-操作要點：
-- 到期後**不需要任何人記得**去收緊——`waiver-expires` 過了就自動恢復嚴格；
-- 換新映像（或真實 modelcar）後把四個 `waiver-*` 清空即可；
-- 想驗證 Gate 會擋：不給 waiver 且 `max-high=0`（Step 3）；想驗證「例外會過期」：把 `waiver-expires` 設成昨天。
-
-## 已知限制（重要）
+## 已知限制
 
 **Trivy 需要下載漏洞資料庫**（來自 `ghcr.io/aquasecurity/trivy-db`，約 100MB+）。
 
 - 若叢集**無法連外**：Trivy 會拿不到 DB，掃描結果為空 → 統計為 0 → **GATE 會「靜默通過」**。
   這是最危險的假陽性。
-- 目前程式碼的處理：拿不到報告時記為 0 並印 `WARN`，不阻斷（避免 M2 一上就永遠紅）。
+- 目前程式碼的處理：拿不到報告時記為 0 並印 `WARN`，不阻斷。
 
-**正式環境應該**：
+**正式環境規劃**：
 1. 用 `TRIVY_DB_REPOSITORY` 指向內網鏡像的 DB，或
 2. 預先把 DB 下載到 PVC / OCI artifact，用 `--skip-db-update` 讀本地 DB，或
 3. 在 Gate 判定裡加一條「掃描必須真的有結果」（`Results` 非空）才算通過
-
-> ✅ 第 3 條已實作（2026-11-06）：`trivy-scan` 會寫 `scan-status=ok|failed`，
-> `gate-evaluate` 在 `require-scan-success=true`（預設）時，掃描失敗直接 `GATE1 FAIL`，
-> **waiver 不適用**（例外是接受已知風險，不是接受「不知道」）。
 
 ### 掃描失敗的三種典型原因
 
@@ -321,13 +288,4 @@ oc get pipelinerun -n modelops-pipelines \
 | `報告中沒有任何掃描目標` | 映像拉不到 / 掃描目標為空 | 檢查 `scan-image` 與 pull secret |
 
 > 這三種都會讓「漏洞數 = 0」，若沒有 `require-scan-success` 就會**靜默通過**——
-> 這正是 2026-11-06 實測踩到的情境（PVC 只有 1Gi，DB 寫不進去，GATE 卻顯示 PASS 0/0）。
 
-## 與 M1 / M3 的界線
-
-| 階段 | 內容 |
-|---|---|
-| M1 | `resolve → deploy → teardown`（無 Gate） |
-| **M2（本階段）** | 加 **GATE 1**（合規 + CVE），報告落 S3 |
-| M3 | 加 **GATE 2**（garak 紅隊）+ 人工審批 + 治理（AuthPolicy/Subscription） |
-| 後續 | Registry 回寫（等 Registry 定位明確後） |

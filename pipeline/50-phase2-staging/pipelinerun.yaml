@@ -81,7 +81,7 @@ spec:
     # 掃描報告 / 紅隊證據 / 審批記錄；留空則只記 staging 這一段。
     # Phase 1 的 run id：verify-handoff 會去 S3 取它的 handoff.json 逐項校驗
     - name: phase1-run-id
-      value: "phase1-full-run-doesnotexist"
+      value: "phase1-full-run-bkg8z"
     # 有 handoff 時這兩個只是 fallback（校驗失敗不會退用它們，直接擋）
     - name: gate-result
       value: "passed"
@@ -93,14 +93,14 @@ spec:
     # true = 審批人不能是 auto-approve（測試捷徑的 decision 也是 approved）。
     # 你目前 Phase 1 用 auto-approve 測試，所以先留 false；正式環境請改 true。
     - name: require-human-approver
-      value: "false"
+      value: "true"
     # MaaS 發佈**不在本 run**：本 run 只負責「部署 + 登記」。
     # 部署與登記完成後，另跑獨立流水線：
     #   oc create -f pipeline/80-phase3-maas/pipelinerun.yaml
     # Registry 的 version 名稱。空 = 用 PipelineRun 名（每條 run 一筆，可追溯）。
     # 想用語意化版本就填，例如 "v1"、"2026.11-rc1"；同值重跑＝更新那一筆，不會新增。
     - name: model-version
-      value: "v1"
+      value: "v2"
     # staging 保留模型（不自動拆）
     - name: run-teardown
       value: "false"

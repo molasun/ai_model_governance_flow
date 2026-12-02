@@ -2,7 +2,8 @@
 #
 # 為何獨立於 M0 的 rbac.yaml：
 #   M0 的 pipeline-runner 只在 modelops-pipelines 內有最小權限（不碰叢集資源）。
-#   M1 起 deploy-model 要真的在 ai-sandbox 建立 LLMInferenceService / MaaSModelRef，
+#   M1 起 deploy-model 要真的在 ai-sandbox 建立 LLMInferenceService；
+#   MaaSModelRef 只有明確 opt-in（create-maasmodelref=true）時才建。
 #   因此需要「該命名空間」的操作權限。刻意用 Role（namespace 級）而非 ClusterRole，
 #   維持最小權限：Pipeline 只能動 ai-sandbox，不能碰生產 llm / models-as-a-service。
 #

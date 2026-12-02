@@ -32,7 +32,7 @@ spec:
       value: "ai-staging"
     # 要發佈的 Registry 版本（Phase 2 用 model-version=v1 登記的話就填 v1）
     - name: model-version
-      value: "v1"
+      value: "v2"
 
     # Registry：必須走 Route，且需要 Bearer token（與 EvalHub 同一把）
     - name: registry-url
@@ -46,9 +46,9 @@ spec:
     # MaaS 對外：路徑預設自動取自 LLMInferenceService.status.url
     # （本叢集實測是 /ai-staging/opt-125m-sim；/llm/opt-125m-sim 會 503）
     - name: gateway-url
-      value: ""                                   # 需要時才覆寫
+      value: "" # 需要時才覆寫
     - name: maas-domain
-      value: ""                                   # 僅在讀不到 status.url 時當 fallback
+      value: "" # 僅在讀不到 status.url 時當 fallback
     # 訂閱/策略的 owner。**必須包含「要用 key 的那個身份」**，否則：
     #   /v1/subscriptions 不會列出這個訂閱 → 建 key 時只能選別的 → 呼叫我們的模型 403
     #   （subscription xxx does not include model ai-staging/opt-125m-sim）

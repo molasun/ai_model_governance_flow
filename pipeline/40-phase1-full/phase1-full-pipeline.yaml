@@ -111,8 +111,8 @@ spec:
       default: maas-default-gateway
     - name: create-maasmodelref
       type: string
-      default: "true"
-      description: 是否註冊進 MaaS；沙箱只做評測/smoke test 時設 false
+      default: "false"
+      description: 是否註冊進 MaaS；Phase 1 預設 false，只有要驗證治理入口時才設 true
     - name: deploy-url-preference
       type: string
       default: bridge

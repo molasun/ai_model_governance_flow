@@ -16,8 +16,7 @@ metadata:
 spec:
   pipelineRef:
     name: phase1-sandbox
-  # ⚠️ 用 taskRunTemplate 指定 SA（頂層 serviceAccountName 在 Tekton v1 已 deprecated，
-  #   部分版本會被忽略 → 回退到預設 SA `pipeline` → 所有 oc 操作 forbidden）。
+  # ⚠️ 用 taskRunTemplate 指定 SA
   taskRunTemplate:
     serviceAccountName: pipeline-runner
   workspaces:
@@ -29,6 +28,7 @@ spec:
       value: model.yaml
     - name: run-teardown
       value: "true"
-    # 是否註冊進 MaaS。只做評測／smoke test 時設 false（不建 MaaSModelRef）
+    # 是否註冊進 MaaS。Phase 1 預設 false（不建 MaaSModelRef）；
+    # 只有要驗證治理入口時才改成 true。
     - name: create-maasmodelref
-      value: "true"
+      value: "false"

@@ -1,8 +1,5 @@
 # M0 — Tekton 基建驗證
 
-> 目標：確認 Tekton Pipelines 可用，並跑通一條「參數 → Task → 結果」的最小 Pipeline。
-> 不碰任何模型邏輯；這是後續 M1（simulated 閉環）的地基。
-
 ## 資源
 
 | 檔案 | 資源 | 用途 |
@@ -51,7 +48,6 @@ oc apply -f mock-pipeline.yaml
 
 ```bash
 oc apply -f pipelinerun.yaml
-# 或直接 tkn 啟動（若有 tkn CLI）：
 # tkn pipeline start mock-pipeline -s pipeline-runner -p message=hello-modelops-m0 -n modelops-pipelines
 ```
 
@@ -83,18 +79,9 @@ oc get pipelinerun mock-pipeline-run -n modelops-pipelines -o jsonpath='{range .
 | `CouldntGetTask` / `CouldntGetPipeline` | Task/Pipeline 未套用或 namespace 錯 | `oc get task,pipeline -n modelops-pipelines` |
 | task pod ImagePullBackOff | `ubi9/ubi-minimal` 拉不到（需 registry 權限） | 換成叢集可拉的基礎映像，或確認 pull secret |
 | CRD 缺失 `no matches for kind` | Tekton operand 未 reconcile | 見 Step 0 |
-| **`oc get pipeline` 查不到、但 `already exists`** | **叢集同時裝了 Tekton 與 Kubeflow Pipelines，`pipeline` 短名撞車**（`pipelines.tekton.dev` vs `pipelines.pipelines.kubeflow.org`） | 一律用**完整資源名**：`oc get pipeline.tekton.dev` / `task.tekton.dev` / `pipelinerun.tekton.dev` |
+| **`oc get pipeline` 查不到、但 `already exists`** | **集群同時裝了 Tekton 與 Kubeflow Pipelines，`pipeline` 短名撞車**（`pipelines.tekton.dev` vs `pipelines.pipelines.kubeflow.org`） | 一律用**完整資源名**：`oc get pipeline.tekton.dev` / `task.tekton.dev` / `pipelinerun.tekton.dev` |
 
-> ⚠️ **本叢集實測**（2026-11-05）：`oc get pipeline`（短名）會被解析到 Kubeflow 的
+> ⚠️ **實測**：`oc get pipeline`（短名）會被解析到 Kubeflow 的
 > `pipelines.pipelines.kubeflow.org`，導致 Tekton 的 Pipeline「已存在但查不到」的假象。
 > 查 Tekton 資源務必帶 `.tekton.dev` 後綴。
 
-## 下一步（M1）
-
-M0 通過後，M1 會新增：
-- `resolve-model`（從 MinIO 讀模型清單，輸出 model name + mode）
-- `deploy-model`（呼叫 `install_model.sh --file models/simulated/opt-125m.yaml`）
-- `teardown`（呼叫 `uninstall_model.sh`）
-
-這些 Task 沿用 M0 驗證過的「params 進、results 出」契約；M1 起 `pipeline-runner` SA 需擴充
-對 `ai-sandbox` namespace 的 resource 管理權限（M0 刻意保持最小）。

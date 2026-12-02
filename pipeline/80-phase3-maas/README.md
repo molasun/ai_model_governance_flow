@@ -2,6 +2,9 @@
 
 > 本目錄目前只有一件事：**把 Phase 2 已經部署、已經登記的模型版本，掛進 MaaS 治理面，並驗證它真的受保護。**
 > 計量（按 key 統計 token）、key 輪換、下架屬後續範圍。
+>
+> 逐項驗收：[`VERIFICATION.md`](VERIFICATION.md)；API 行為與 external 陷阱：
+> [`../../docs/maas-api.md`](../../docs/maas-api.md)。
 
 ## 0. 責任分工（2026-11-23 定案）
 
@@ -140,7 +143,9 @@ oc create -f pipeline/80-phase3-maas/pipelinerun.yaml
 ./scripts/maas-key.sh test --model opt-125m-sim --key sk-oai-…
 ```
 
-## 5. 判據
+## 5. 快速驗證
+
+完整實測與平台阻塞記錄見 [`VERIFICATION.md`](VERIFICATION.md)。
 
 | 檢查 | 期望 | 依據 |
 |---|---|---|

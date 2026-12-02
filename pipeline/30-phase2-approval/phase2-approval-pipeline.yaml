@@ -70,8 +70,8 @@ spec:
       default: maas-default-gateway
     - name: create-maasmodelref
       type: string
-      default: "true"
-      description: 是否註冊進 MaaS（false = 只建 KServe）
+      default: "false"
+      description: 是否註冊進 MaaS；預設只建 KServe，要驗證治理入口時才設 true
     - name: run-teardown
       type: string
       default: "true"

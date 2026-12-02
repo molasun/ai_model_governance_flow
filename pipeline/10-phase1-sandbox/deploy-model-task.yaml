@@ -1,7 +1,7 @@
 # deploy-model —— Phase 1 第二步：在沙箱部署模型
 #
 # 職責：把 resolve-model 解析出的 name/namespace，部署成
-#   LLMInferenceService（模型本體）+ MaaSModelRef（進入 MaaS 治理的入口）。
+#   LLMInferenceService（模型本體）+ 可選 MaaSModelRef（進入 MaaS 治理的入口）。
 #
 # M1 的實作取捨：
 #   直接 `oc apply` 內聯清單（清單內容與 scripts/lib/model-render.sh 的 simulated 渲染一致），
@@ -20,7 +20,7 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: ai-model-governance-flow
 spec:
-  description: 在沙箱命名空間部署 simulated 模型（LLMInferenceService + MaaSModelRef）
+  description: 在沙箱命名空間部署 simulated 模型（LLMInferenceService；MaaSModelRef 需 opt-in）
   params:
     - name: model-name
       type: string
@@ -52,8 +52,8 @@ spec:
       description: 等待 LLMInferenceService Ready 的上限（秒）
     - name: create-maasmodelref
       type: string
-      default: "true"
-      description: 是否同時建立 MaaSModelRef（註冊進 MaaS 治理）。沙箱只驗模型本身時設 false
+      default: "false"
+      description: 是否同時建立 MaaSModelRef；Phase 1 預設 false，只有要驗證治理入口時才設 true
     - name: url-preference
       type: string
       default: "cluster"
@@ -251,8 +251,8 @@ spec:
         EOF
 
         # 2) MaaS 治理入口（僅 ModelRef；授權/訂閱屬 M3）
-        #    sandbox 只驗模型本身時可設 create-maasmodelref=false：
-        #    這樣就完全不會有 MaaSModelRef，評測/smoke test 只需 KServe 的 workload Service。
+        #    Phase 1 預設不建 MaaSModelRef；只有要驗證治理入口時才設 true。
+        #    預設 false 時，評測/smoke test 只需 KServe 的 workload Service。
         if [ "$CREATE_MAAS" = "true" ]; then
         cat <<EOF | oc apply -f -
         apiVersion: maas.opendatahub.io/v1alpha1

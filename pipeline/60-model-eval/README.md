@@ -4,6 +4,9 @@
 > **不阻斷**流程（預設），需要時可一鍵升級成 Gate。
 >
 > 對應原版 `#12 benchmark（GuideLLM）`，但把「執行」交給 EvalHub，本目錄只做客戶端。
+>
+> 逐項驗收：[`VERIFICATION.md`](VERIFICATION.md)；Phase 2 設計：
+> [`../../docs/design/phase2-staging.md`](../../docs/design/phase2-staging.md)。
 
 ## 流程
 
@@ -62,7 +65,7 @@ model-eval ─▶ benchmark-guidellm ─▶（finally）upload-run-bundle（stag
 | 項目 | 檢查 |
 |---|---|
 | 有「正在跑」的模型 | `oc get llminferenceservice -n ai-sandbox`；Phase 1 預設會 teardown，評測時請 `run-teardown=false` |
-| **不要註冊 MaaS** | Phase 1 傳 `create-maasmodelref=false`：只建 KServe，評測打 workload Service，不必先有 MaaSModelRef/授權 |
+| **不要註冊 MaaS** | Phase 1 預設 `create-maasmodelref=false`：只建 KServe，評測打 workload Service，不必先有 MaaSModelRef/授權 |
 | EvalHub 就緒 | `oc get deploy -n evalhub evalhub`；`spec.providers` 需含 **guidellm** |
 | EvalHub 位址 | **同叢集優先用 Service**（見下方「用 Service 還是 Route」） |
 | EvalHub token | `oc create secret generic evalhub-token -n modelops-pipelines --from-literal=token="$(oc whoami -t)"` |
@@ -226,7 +229,12 @@ oc run curl-probe -n modelops-pipelines --rm -i --restart=Never --image=curlimag
 
 Results：`job-id`、`state`、`output-tps`、`requests-per-sec`、`mean-ttft-ms`、`report-uri`。
 
-## 先驗證再跑 Task（`eval-smoke.sh`）
+## 快速驗證（`eval-smoke.sh`）
+
+- [ ] `eval-smoke.sh` 回應 `completed`
+- [ ] `rps`／`tps`／`ttft` 至少一項非 0
+- [ ] 同一組參數能重跑 Task
+- [ ] 完整矩陣與失敗案例見 [`VERIFICATION.md`](VERIFICATION.md)
 
 Task 跑一次含 adapter 冷啟動要 1–2 分鐘，遇到設定錯誤更是白等到 `timeout`。**先用 `eval-smoke.sh` 確認數字是真的**，再進 Pipeline。它是單一入口，預設走 EvalHub CLI，沒有 CLI（或 `USE_CURL=1`）時自動退回 curl：
 

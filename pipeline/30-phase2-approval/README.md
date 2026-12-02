@@ -1,11 +1,5 @@
 # M3 — 人工門禁（Human-in-the-loop Gate）
 
-> 目標：把「**人批准了才繼續**」這件事變成 Pipeline 的一等公民。
-> 對應原版 ModelOps Phase 2 的 `wait-for-approval`（#8）。
->
-> 與 GATE 1 的分工：GATE 1 是**機器判定**（漏洞數超標就擋）；本 Gate 是**人判定**
-> （商業價值、時程、風險接受）。兩者互補，不是替代。
-
 ## 流程
 
 ```
@@ -21,13 +15,7 @@ resolve-model ──▶ wait-approval（人工，Pipeline 在此停住）──�
 | 後端 | 啟用方式 | 狀態真源 | 適合 |
 |---|---|---|---|
 | **A. ConfigMap**（預設） | `approval-api-url` 留空 | `ConfigMap approval-gate` | UI 尚未就緒、純 K8s 環境 |
-| **B. 外部審批 API** | `approval-api-url` 填 URL | 外部服務（如原版 Model Intake UI 的 SQLite） | 已有或要自建審批 UI |
-
-> 原版 `jhurlocker/ModelOps` 用的是後端 B（Flask UI + SQLite，Task 輪詢 `GET /api/plans/{id}`）。
-> 本實作兩種都支援，並刻意修掉原版三個坑：
-> **空 URL 不 auto-approve**（原版會 fail-open 自動批准）、
-> **plan-id 由 Pipeline 顯式傳入**（原版 Task 預設 `taskRun.name`，與 plan 鍵對不上）、
-> **API 連續失敗 N 次即失敗**（原版把錯誤吞掉、白等 1 小時）。
+| **B. 外部審批 API** | `approval-api-url` 填 URL | 外部服務 | 已有或要自建審批 UI |
 
 ### 審批證據（`evidence-*` 參數）
 
@@ -41,18 +29,16 @@ Task 可接收上游 GATE1 的結果，寫進 `approval-record.txt/json` 與 API
 | `evidence-waiver` | `compliance-scan.results.waiver-applied` |
 
 這些欄位**不參與判定**（決策仍是 approved / rejected / timeout），只是讓審批者「帶著證據批准」。
-單獨使用本 Task 時全部留空即可。整合範例見 [`../40-phase1-full/`](../40-phase1-full/)。
+單獨使用本 Task 時全部留空即可。
 
 ### 審批證據（GATE2 · 紅隊）
 
-GATE1 只回答「有沒有已知漏洞」，不回答「模型能不能被越獄」。所以從 2026-11-18 起，
-Task **自己從 `artifacts` workspace 讀 `security.json`**（不靠 params/results，因為
-`run-security-scan=false` 時該 Task 被 `when` 跳過、results 是空的），寫進：
+GATE1 只回答「有沒有已知漏洞」，不回答「模型能不能被越獄」：
 
 - `approval-record.json` 的 `security` 段（`present/state/pass/attack_success_rate/max_asr/threshold/asr_source/endpoint_kind/job_id`）
 - `approval-record.txt` 的 `evidence-security-*` 行
-- API payload 的 `security` 物件（外部審批 UI 也看得到）
-- Task 日誌開頭的 `GATE2 : …` 一行
+- API payload 的 `security` 物件
+- Task 日誌開頭
 
 | 情況 | 記錄內容 |
 |---|---|
@@ -61,7 +47,7 @@ Task **自己從 `artifacts` workspace 讀 `security.json`**（不靠 params/res
 | GATE2 沒跑 | `present=false`、`pass=null` —— **不要**讀成「通過」 |
 
 `approval-record.json` 的 schema 因此升到 `modelops.approval/v2`。
-L1 契約測試（3 種情況）已移到 `local-validation/`，不在 repo；本文件只保留叢集/L2 驗證。
+
 
 ### 後端 A：ConfigMap
 
@@ -108,15 +94,12 @@ oc create configmap approval-gate -n modelops-pipelines \
 oc get configmap approval-gate -n modelops-pipelines -o jsonpath='{.data}{"\n"}'
 ```
 
-> 為什麼預設用 ConfigMap：零額外服務就能端到端驗證；物件本身的 `managedFields` /
-> audit log 天然記錄「誰、何時」改的；之後換成審批 API 時，Task 的參數與 result 契約不用改。
-
 ### 後端 B：外部審批 API
 
 Task 會先 `POST {approval-api-url}/api/plans` 提交審批單，再每 `poll-seconds` 輪詢
 `GET {approval-api-url}/api/plans/{plan-id}`，直到 `status` 變成 `approved` / `rejected`。
 
-最小 API 契約（與原版一致，另加冪等）：
+最小 API 契約：
 
 | 方法 / 路徑 | 請求 | 回應 |
 |---|---|---|
@@ -143,7 +126,7 @@ curl -s -X POST "$API/api/plans/<plan-id>/reject" -H 'Content-Type: application/
   所以審批單號 = PipelineRun 名稱，直接 `oc get pipelinerun` 就能拿到。
 - 需要認證時填 `approval-api-token-secret: <ns>/<secret>`，Task 會讀 `data.token` 當 `Authorization: Bearer`。
   對應 RBAC 已在 `rbac-approval.yaml` 用 `resourceNames: [approval-api-token]` 限縮。
-- 空 URL 一定要走後端 A，**不會**像原版那樣自動放行。
+- 空 URL 一定要走後端 A
 
 ## 資源
 
@@ -173,19 +156,18 @@ oc apply -f mock-approval-api.yaml
 oc rollout status deploy/mock-approval-api -n modelops-pipelines
 ```
 
-前置：M1/M2 的 `resolve-model` / `deploy-model` / `teardown` Task、`pipeline-runner` SA、
+前置：`resolve-model` / `deploy-model` / `teardown` Task、`pipeline-runner` SA、
 `model-definition` ConfigMap、`ai-sandbox` ns 已存在。
 
-## 驗證
+## 快速驗證
 
 A/B/C/D 的完整測試步驟、判定表與實測證據集中在 [`VERIFICATION.md`](VERIFICATION.md)。
 
-快速檢查：
+- [ ] Task 日誌顯示 `後端 : configmap` 或 `後端 : api（http://…）`
+- [ ] 批准後 `deploy-model` / `teardown` 才開始執行
+- [ ] 拒絕／逾時時，下游 Task 完全不被建立
+- [ ] 批准必須有 `approver`；只有 `decision=approved` 會被判 `invalid`
 
-- 看 Task 日誌第二行：`後端 : configmap` 或 `後端 : api（http://…）`
-- 批准後：`deploy-model` / `teardown` 才開始執行
-- 拒絕／逾時：下游 Task 完全不被建立
-- 批准必須有 `approver`；只有 `decision=approved` 會被判 `invalid`
 ## 審批記錄
 
 Task 會把判斷結果寫成 `approval-record.txt`（在 `artifacts` workspace）：
@@ -221,13 +203,3 @@ scope 之後接上 S3 上傳（與 `compliance-scan` 的 `upload-report` 同一�
 | `ERROR: 取不到審批 API token` | Secret 不存在或缺 `token` key，或 RBAC 未給 | 建 Secret `--from-literal=token=...`；確認 `resourceNames` 與 Secret 名稱一致 |
 | API 一直回 `pending` | 批准打到了不同的 plan-id | plan-id = PipelineRun 名稱，用日誌 `審批單號` 或 `oc get pipelinerun` 核對 |
 | `HTTP 404` 於 `POST /api/plans` | mock/審批服務未部署或路徑不同 | `oc rollout status deploy/mock-approval-api -n modelops-pipelines`；確認 API 契約 |
-
-## 後續
-
-| 項目 | 狀態 |
-|---|---|
-| `wait-approval` 雙後端 | ✅ 已驗證（批准／拒絕／逾時） |
-| 外部審批 API | ✅ 已實作；`mock-approval-api.yaml` 供驗證 |
-| Model Intake UI（ADR D4） | ⬜ 待做；接上四個 API 端點即可，Task 不用改 |
-| 換成 Tekton `ApprovalTask` | ⬜ 可選；等需要更細的權限模型再評估 |
-| Phase 2 切片 A/B/C/D | ✅ 已實作於 [`../50-phase2-staging/`](../50-phase2-staging/) |

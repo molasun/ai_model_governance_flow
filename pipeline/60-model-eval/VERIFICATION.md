@@ -72,7 +72,7 @@
 ### 3.0 前置：只部署 KServe（不要註冊 MaaS）
 
 評測只需要一個能講 OpenAI API 的端點；`MaaSModelRef` 會引入 Authorino/Subscription，
-讓「模型壞了」與「治理沒配好」混在一起。所以先用 `create-maasmodelref=false` 部署：
+讓「模型壞了」與「治理沒配好」混在一起。Phase 1 預設 `create-maasmodelref=false`，只建 KServe：
 
 ```bash
 # A. 確認 Task 已含新參數
