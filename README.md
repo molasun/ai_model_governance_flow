@@ -5,57 +5,55 @@
 
 ## 核心目標
 
-把外部模型（HuggingFace / OCI modelcar / S3 權重）經過「合規掃描 → 沙箱驗證 → 人工審批 → staging 基準測試 → MaaS 生產發布」五道關卡，全程在 Model Registry 留下可審計軌跡，最終以「模型即服務（MaaS）」形式發布給企業使用者。
+把模型（simulated / internal / external）經過「合規掃描 → 沙箱驗證 → 人工審批 → staging 基準測試 → MaaS 發布」五道關卡，全程在 Model Registry 留下可審計軌跡，最終以「模型即服務（MaaS）」形式發布給企業使用者。
 
 ## 設計決策摘要（ADR）
 
 | # | 決策 | 選擇 | 說明 |
 |---|------|------|------|
 | D1 | Pipeline 引擎 | **Tekton Pipelines** | 沿用參考 repo 技術棧；CD 層保留 ArgoCD GitOps 集成可能性 |
-| D2 | 模型來源 | **HF / OCI modelcar / S3 三選一** | `model-source` 參數於 PipelineRun 啟動時指定，接口抽象化 |
+| D2 | 模型來源 | **simulated / internal / external** | simulated 用 CPU 模擬器；internal 用 KServe + GPU；external 接外部 endpoint |
 | D3 | 平台前置 | **repo 內 `platform-config/` 目錄** | 以 GitOps/腳本方式交付 Model Registry、EvalHub、MinIO、MaaS 前置等 CR |
-| D4 | 審批機制 | **自建 UI（範例）+ 標準 API 契約** | 對外暴露 OpenAPI 契約，可被 Jira/ServiceNow/企業 SSO 等第三方替換 |
+| D4 | 審批機制 | **ConfigMap 後端 + 外部 API 契約** | 預設 ConfigMap；可替換為外部審批服務；審批 UI（`app/`）尚未開始 |
 | D5 | 環境隔離 | **同集群 namespace 隔離（L1）** | 預留 OpenShift Virtualization VM 強隔離（L2）升級路徑 |
 
 ## 三階段流水線總覽
 
+```mermaid
+flowchart LR
+  subgraph P1["Phase 1 · ai-sandbox"]
+    A[resolve-model] --> B[GATE1 合規/CVE]
+    B --> C[deploy-model]
+    C --> D[GATE2 garak]
+    D --> E[teardown]
+    E --> F[人工批准]
+  end
+
+  subgraph P2["Phase 2 · ai-staging"]
+    G[verify-handoff] --> H[deploy-staging]
+    H --> I[grant-access]
+    I --> J[benchmark]
+    J --> K[register-model]
+  end
+
+  subgraph P3["Phase 3 · MaaS"]
+    L[verify-registry-entry] --> M[publish-maas]
+    M --> N[匿名 401 / 帶 key 200]
+  end
+
+  F --> G
+  K --> L
+  M -.選配.-> O[Guardrails Pipeline]
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                 Model Governance UI（自建審批/觸發 UI）                     │
-│                 觸發 PipelineRun / 展示部署計劃 / 批准 / 拒絕              │
-└───────────────────────────────┬──────────────────────────────────────────┘
-                                 │ 觸發（手動 / EventListener / GitOps）
-                                 ▼
-┌──────────────────────────────────────────────────────────────────────────┐
-│          Tekton Pipeline: model-governance-pipeline                       │
-│                                                                            │
-│  PHASE 1 · Sandbox（namespace: ai-sandbox，強隔離）                        │
-│   resolve-model → compliance-scan(Gate1) → gpu-advisor → provision        │
-│   → deploy(vLLM) → security-scan(Gate3, garak) → update-registry          │
-│                                                                            │
-│  PHASE 2 · Staging（namespace: ai-staging，人工審批）                      │
-│   teardown-sandbox → gpu-advisor → submit-plan → wait-approval(Gate2)     │
-│   → provision → deploy → grant-access ∥ benchmark(GuideLLM)              │
-│   → register(Registry LIVE + 證據；此版無 PRODUCTION-READY 狀態)           │
-│                                                                            │
-│  PHASE 3 · MaaS（可選，namespace: llm + models-as-a-service）             │
-│   production-gate → deploy-maas(LLMInferenceService+MaaSModelRef)         │
-│   → configure-governance(Subscription+AuthPolicy) → smoke-test → register │
-│   → guardrails(input/output rails + deterministic PII + policy catalog)   │
-└──────────────────────────┬────────────────────────────────────────────────┘
-        │ 註冊軌跡               │ 報告/結果             │ 評估                │ 發布
-        ▼                       ▼                       ▼                     ▼
- ┌──────────────┐      ┌───────────────┐      ┌───────────────┐      ┌───────────────┐
- │ Model        │      │ MinIO (S3)    │      │ EvalHub       │      │ MaaS Gateway  │
- │ Registry     │      │ 掃描報告/基準  │      │ garak+GuideLLM│      │ (Kuadrant+    │
- │ (MLflow式)   │      │ 結果          │      │               │      │  Authorino)   │
- └──────────────┘      └───────────────┘      └───────────────┘      └───────────────┘
-```
+
+- Phase 1 產出 `handoff.json`，內含 GATE1／GATE2／approval 證據。
+- Phase 2 使用 `run-teardown=false` 保留 staging 模型，並把結果登記到 Registry。
+- Phase 3 只發佈已登記的版本，建立 Subscription／AuthPolicy／MaaSModelRef。
+- Guardrails 是獨立的 Phase 3 切片，不修改 `publish-maas` 建立的物件。
 
 ## 目錄導航（**實際結構**）
 
-> 早期設計稿曾規劃 `docs/`、`platform/`、`pipeline/`、`app/`、`gitops/` 五個目錄；
-> 實際落地的是以下目錄。`app/`、`gitops/` 尚未開始。
+> 目前目錄以平台、Pipeline、模型設定與文件為主；`app/`、`gitops/` 尚未開始。
 
 | 路徑 | 內容 | 狀態 |
 |------|------|------|
@@ -71,7 +69,9 @@
 | 文件 | 用途 |
 |---|---|
 | [`docs/status.md`](docs/status.md) | **專案現況**：三階段進度、端到端判據、平台限制、技術債、下一步 |
+| [`pipeline/README.md`](pipeline/README.md) | **Pipeline 索引**：模組、跨階段介面、共同 Tekton 約定 |
 | [`docs/phase3-closeout.md`](docs/phase3-closeout.md) | **Phase 3 收納/逐步驗證**：模型、跨叢集、護欄、policy catalog、bundle |
+| [`docs/design/phase3-guardrails.md`](docs/design/phase3-guardrails.md) | **Phase 3 護欄設計**：決策、rails、policy catalog 與驗收邊界 |
 | [`docs/design/roadmap.md`](docs/design/roadmap.md) | **Phase 3 後續規劃**：audit 語義、FPR、topical、groundedness、toxicity |
 | [`docs/verification.md`](docs/verification.md) | **驗證手冊**：每個階段「指令 → 判據 → 失敗對照」，含假陽性總表 |
 | [`docs/external-model-usage-logging-runbook.md`](docs/external-model-usage-logging-runbook.md) | **External 模型 + usage logging 復現手冊**：安裝、401/200、log 落地與 cleanup 驗證 |
@@ -129,6 +129,15 @@ bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
 # 6. 取得使用者 API key 後呼叫
 bash scripts/maas-key.sh create --name my-key --subscription opt-125m-sim-free --env-file .env.local
 ```
+
+### 三階段 Pipeline 入口
+
+| 階段 | 入口 | 驗證 |
+|---|---|---|
+| Phase 1 | [`pipeline/40-phase1-full/README.md`](pipeline/40-phase1-full/README.md) | [`VERIFICATION.md`](pipeline/40-phase1-full/VERIFICATION.md) |
+| Phase 2 | [`pipeline/50-phase2-staging/README.md`](pipeline/50-phase2-staging/README.md) | [`VERIFICATION.md`](pipeline/50-phase2-staging/VERIFICATION.md) |
+| Phase 3 MaaS | [`pipeline/80-phase3-maas/README.md`](pipeline/80-phase3-maas/README.md) | [`VERIFICATION.md`](pipeline/80-phase3-maas/VERIFICATION.md) |
+| Phase 3 Guardrails | [`pipeline/85-phase3-guardrails/README.md`](pipeline/85-phase3-guardrails/README.md) | [`VERIFICATION.md`](pipeline/85-phase3-guardrails/VERIFICATION.md) |
 
 逐步驗收請照 [`docs/verification.md`](docs/verification.md)；
 Phase 3 的模型/跨叢集/護欄/policy 驗收看 [`docs/phase3-closeout.md`](docs/phase3-closeout.md)，

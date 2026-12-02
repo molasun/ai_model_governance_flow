@@ -42,7 +42,7 @@ oc get pipelinerun "$RUN" -n modelops-pipelines \
 
 - `MaaSSubscription/opt-125m-sim-basic`：`tokenRateLimits 100/1m`
 - `MaaSAuthPolicy/opt-125m-sim-access`：包含 `maas-subjects` 指定的群組／使用者
-- `MaaSModelRef/opt-125m-sim`：`modelRef.kind=LLMInferenceService`，不是 bridge
+- `MaaSModelRef/opt-125m-sim`：`modelRef.kind=LLMInferenceService`
 
 **端到端**
 
