@@ -1,0 +1,30 @@
+# 第二個 Gateway 的 istio-proxy 資源 ConfigMap
+#
+# 為什麼要獨立一份（不能共用 maas-gateway-options）：
+#   同一個 ConfigMap 會被多個 Gateway 的 parametersRef 引用時，名字衝突且無法各自調整。
+#   且與 maas-gateway-options 相同的坑：parametersRef 只在 Gateway 建立時套用，
+#   此 ConfigMap 必須「先於 Gateway」存在，否則 istio-proxy 停在預設 1Gi，
+#   Kuadrant wasm-shim 載入失敗（fail closed）→ 503 wasm_fail_stream。
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識歸屬
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obs-gateway-options
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+data:
+  deployment: |
+    spec:
+      template:
+        spec:
+          containers:
+            - name: istio-proxy
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: "2"
+                  memory: 2Gi

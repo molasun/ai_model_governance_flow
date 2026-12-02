@@ -1,0 +1,56 @@
+# InferenceService：Qwen2.5-3B-Instruct（KServe RawDeployment + vLLM）
+#
+# 幾個刻意的選擇：
+#   - deploymentMode=RawDeployment：不需要 Knative，Pod 直接由 Deployment 管理（這台叢集就是這樣跑的）
+#   - storageUri=hf://…：KServe storage initializer 會把權重拉到 /mnt/models（Qwen 非 gated，無需 token）
+#   - nodeSelector 限定 g5.2xlarge（A10G 24G）：T4 只有 16G，3B bf16 + KV 會吃緊
+#   - minReplicas=1 / maxReplicas=1：避免 scale-to-zero 造成首次請求數分鐘延遲
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: qwen25-3b
+  namespace: ai501
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: model-serving
+  annotations:
+    # ⚠️ 不要硬寫 `serving.kserve.io/deploymentMode: RawDeployment`（實測踩到）：
+    #    這台叢集的 KServe 預設是 Serverless(Knative)，強制 RawDeployment 會產出
+    #    **單容器 Pod + headless Service**，Service 的 :80 沒有 queue-proxy 接 → connection refused。
+    #    保持叢集預設（註解掉）即可，Pod 會是 2/2（kserve-container + queue-proxy），Route 才正常。
+    # serving.kserve.io/deploymentMode: RawDeployment
+    openshift.io/display-name: "Qwen2.5-3B-Instruct"
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    # GPU 節點帶 taint（實測：不加會一直 Pending，事件寫「had untolerated taint {nvidia.com/gpu: g5}」）
+    # 這裡選 T4（g4dn，16GB）：兩台 g5(A10G) 已被 llama-32 / llama-32-fp8 佔滿
+    # 若要用 A10G：改 value: g5 + instance-type: g5.2xlarge，並把 runtime 的 --dtype 換回 bfloat16
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Equal
+        value: g4dn
+        effect: NoSchedule
+    nodeSelector:
+      node.kubernetes.io/instance-type: g4dn.2xlarge
+    model:
+      modelFormat:
+        name: vLLM
+      runtime: qwen25-3b
+      storageUri: hf://Qwen/Qwen2.5-3B-Instruct
+      args:
+        # runtime 已固定 --served-model-name，這裡只調推理性質參數
+        # T4 只有 16GB：4K 上下文 + 0.85 利用率較穩（A10G 24GB 可放 8192 / 0.90）
+        - --max-model-len=4096
+        - --gpu-memory-utilization=0.85
+        - --disable-log-requests
+      resources:
+        requests:
+          cpu: "2"
+          memory: 8Gi
+          nvidia.com/gpu: "1"
+        limits:
+          cpu: "4"
+          memory: 20Gi
+          nvidia.com/gpu: "1"

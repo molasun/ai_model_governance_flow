@@ -1,0 +1,93 @@
+# 範例 A：叢集內 CPU 小模型（給護欄當「會說話的對端模型」）
+#
+# 為什麼需要它：
+#   `opt-125m-sim` 是模擬器，只回固定句子 → NeMo 的對話軌解析不了 → 回應 content 為空
+#   （2026-11-25 實測）。護欄驗證需要一個**真的會生成自然語言**的模型。
+#
+# 為什麼是 Ollama + qwen2.5:0.5b：
+#   - CPU 就能跑（不需要 GPU），0.5B 在 2 核上約 10~20 tok/s，驗證夠用
+#   - 內建 OpenAI 相容端點 `/v1/chat/completions`，NeMo 直接可用
+#   - **無鑑權** → 護欄不需要 API key（正好繞開 NeMo 拿不到 key 的問題）
+#
+# 用法：
+#   oc apply -f 01-ollama-cpu.yaml
+#   oc apply -f 02-ollama-pull-job.yaml     # 拉模型（約 400MB，首次 1~3 分鐘）
+#   oc logs -f job/ollama-pull -n ai-staging
+#
+#   # 驗證（應回 200 + 自然語言）
+#   oc run t -n ai-staging --rm -i --restart=Never --image=curlimages/curl:latest -- \
+#     curl -s -m 120 -X POST http://guardrails-model.ai-staging.svc.cluster.local:11434/v1/chat/completions \
+#       -H 'Content-Type: application/json' \
+#       -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"say hi in 5 words"}],"max_tokens":32}'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: guardrails-model
+  namespace: ai-staging
+  labels:
+    app: guardrails-model
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: guardrails-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: guardrails-model
+  template:
+    metadata:
+      labels:
+        app: guardrails-model
+        governance.modelops/role: guardrails-backend
+    spec:
+      containers:
+        - name: ollama
+          image: docker.io/ollama/ollama:0.5.7
+          ports:
+            - containerPort: 11434
+              name: http
+          env:
+            - name: OLLAMA_HOST
+              value: "0.0.0.0:11434"
+            # 讓模型常駐記憶體，避免每次請求冷啟動（驗證時延遲會差很多）
+            - name: OLLAMA_KEEP_ALIVE
+              value: "24h"
+            - name: OLLAMA_NUM_PARALLEL
+              value: "1"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          readinessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts:
+            - name: models
+              mountPath: /root/.ollama
+      volumes:
+        # ⚠️ emptyDir：Pod 重建要重新拉模型。示範環境可接受；
+        #    若常用，改成 PVC（5Gi）以免每次重拉。
+        - name: models
+          emptyDir:
+            sizeLimit: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardrails-model
+  namespace: ai-staging
+  labels:
+    app: guardrails-model
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  selector:
+    app: guardrails-model
+  ports:
+    - name: http
+      port: 11434
+      targetPort: 11434

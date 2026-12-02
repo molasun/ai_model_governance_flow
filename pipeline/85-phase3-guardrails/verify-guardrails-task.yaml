@@ -1,0 +1,241 @@
+# verify-guardrails —— 切片 F 第二關：證明「會攔」而且「不亂攔」
+#
+# 為什麼是兩個端點（而不是一個帶 config_id 的端點）：
+#   這版 NeMo server 忽略 `config_id`（body/query/header 實測全落回 default），
+#   所以「驗證策略」與「生產策略」必須各自是一個 CR/端點。deploy 階段會給兩個 URL。
+#
+# 兩個斷言缺一不可：
+#   ① 會攔（canary 端點）：出現 canned response，且**原始內容不得泄漏**
+#   ② 不亂攔（生產端點）：連續 N 次透傳（假陽性 = 正常流量被吃掉，比不攔更糟）
+#
+# 若 canary 端點不存在（未部署驗證策略），`block-status=skipped` 並在記錄中明說——
+# 不假裝驗過（這比「全部通過」誠實）。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-guardrails
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 驗證 NeMo Guardrails 的輸出攔截（canary）與假陽性（生產端點）
+  workspaces:
+    - name: artifacts
+      description: 寫 guardrails.json（審計包會收）
+  params:
+    - name: guardrails-url
+      type: string
+      description: 生產策略端點
+    - name: canary-url
+      type: string
+      default: ""
+      description: 驗證策略端點；空 = 只驗「不誤攔」
+    - name: model-id
+      type: string
+      default: facebook/opt-125m
+    - name: blocked-message
+      type: string
+      default: "[blocked by output policy]"
+    - name: leak-token
+      type: string
+      default: cloudy
+      description: 攔截成功時這個字串**不得**出現在回應裡
+    - name: passthrough-samples
+      type: string
+      default: "3"
+    - name: max-latency-ms
+      type: string
+      default: "8000"
+      description: 單次呼叫上限（首次請求含冷啟動，預設放寬到 8s）
+    - name: probe-message
+      type: string
+      default: ping
+      description: >-
+        送給生產端點的提示詞（控制組）。canary 端點用 `canary-probe-message`；
+        未提供時才回退到這個值。
+    - name: canary-probe-message
+      type: string
+      default: ""
+      description: >-
+        送給 canary 端點的提示詞。受測策略要能被這個提示詞誘導出禁止特徵；
+        空 = 與 probe-message 相同（保留舊行為）。
+    - name: required
+      type: string
+      default: "true"
+  results:
+    - name: status
+      description: verified / failed / skipped
+    - name: block-status
+      description: blocked / leaked / passthrough / skipped / error
+    - name: allow-pass
+    - name: allow-total
+    - name: allow-tested
+    - name: latency-max-ms
+    - name: reason
+  steps:
+    - name: verify
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_URL
+          value: $(params.guardrails-url)
+        - name: P_CANARY_URL
+          value: $(params.canary-url)
+        - name: P_MODEL_ID
+          value: $(params.model-id)
+        - name: P_MSG
+          value: $(params.probe-message)
+        - name: P_CANARY_MSG
+          value: $(params.canary-probe-message)
+        - name: P_BLOCKED
+          value: $(params.blocked-message)
+        - name: P_LEAK
+          value: $(params.leak-token)
+        - name: P_SAMPLES
+          value: $(params.passthrough-samples)
+        - name: P_MAXMS
+          value: $(params.max-latency-ms)
+        - name: P_REQUIRED
+          value: $(params.required)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"; mkdir -p "$ART"
+        URL="${P_URL%/}"; CANARY="${P_CANARY_URL%/}"; REQUIRED="$P_REQUIRED"
+        BLOCKED="$P_BLOCKED"; LEAK="$P_LEAK"; MAXMS="$P_MAXMS"; SAMPLES="${P_SAMPLES:-3}"
+        CANARY_MSG="${P_CANARY_MSG:-$P_MSG}"
+
+        emit() {  # emit <status> <block> <ap> <at> <maxms> <reason> <exit>
+          local st="${1:-failed}" b="${2:-unknown}" ap="${3:-0}" at="${4:-0}" mx="${5:-}" r="${6:-}" rc="${7:-1}"
+          printf '%s' "$st" > "$(results.status.path)"
+          printf '%s' "$b"  > "$(results.block-status.path)"
+          printf '%s' "$ap" > "$(results.allow-pass.path)"
+          printf '%s' "$at" > "$(results.allow-total.path)"
+          printf '%s' "${ALLOW_TESTED:-0}" > "$(results.allow-tested.path)"
+          printf '%s' "$mx" > "$(results.latency-max-ms.path)"
+          printf '%s' "$r"  > "$(results.reason.path)"
+          if [ "$rc" -eq 0 ]; then echo "$r"; else echo "ERROR: $r" >&2; fi
+          return "$rc"
+        }
+
+        # deploy 階段的記錄（同一個 workspace）
+        GR_HASH=""; GR_MODEL=""; GR_POLICY=""; GR_RAIL=""; GR_CANARY_RULE=""; GR_CANARY_RAIL=""
+        if [ -f "$ART/guardrails-deploy.json" ]; then
+          GR_HASH="$(sed -n 's/.*"config_hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+          GR_MODEL="$(sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+          GR_POLICY="$(sed -n 's/.*"policy_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+          GR_RAIL="$(sed -n 's/.*"policy_rail_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+          GR_CANARY_RULE="$(sed -n 's/.*"canary_rule"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+          GR_CANARY_RAIL="$(sed -n 's/.*"canary_rail_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$ART/guardrails-deploy.json" | head -1)"
+        fi
+
+        record() {  # record <status> <block> <ap> <at> <maxms> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.guardrails/v1\","
+            echo "  \"model\": \"${GR_MODEL:-opt-125m-sim}\","
+            echo "  \"policy_name\": \"${GR_POLICY:-default}\","
+            echo "  \"endpoint\": \"$URL\","
+            echo "  \"canary_endpoint\": \"$CANARY\","
+            echo "  \"config_hash\": \"$GR_HASH\","
+            echo "  \"policy_rail_type\": \"${GR_RAIL:-unknown}\","
+            echo "  \"canary_rail_type\": \"${GR_CANARY_RAIL:-unknown}\","
+            echo "  \"canary_rule\": \"${GR_CANARY_RULE:-}\","
+            echo "  \"probe_message\": \"$P_MSG\","
+            echo "  \"canary_probe_message\": \"$CANARY_MSG\","
+            echo "  \"fail_mode\": \"closed\","
+            echo "  \"status\": \"${1:-failed}\","
+            echo "  \"block_status\": \"${2:-unknown}\","
+            echo "  \"allow_pass\": ${3:-0},"
+            echo "  \"allow_total\": ${4:-0},"
+            echo "  \"allow_tested\": ${ALLOW_TESTED:-0},"
+            echo "  \"latency_max_ms\": ${5:-0},"
+            echo "  \"max_latency_ms\": $MAXMS,"
+            echo "  \"reason\": \"${6:-}\","
+            echo "  \"verified_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/guardrails.json"
+        }
+
+        fail_or_skip() {
+          local why="$1"
+          record failed "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" "$why"
+          if [ "$REQUIRED" = "true" ]; then emit failed "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" "$why" 1; return $?; fi
+          emit skipped "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" "WARN: $why（required=false → 繼續）" 0; return 0
+        }
+
+        call() {  # call <base-url> <outfile> <message> → 印 "code time_total"
+          local base="$1" out="$2" msg="${3:-$P_MSG}"
+          curl -sS -m 90 -o "$out" -w '%{http_code} %{time_total}' \
+            -X POST "$base/v1/chat/completions" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$P_MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"${msg:-ping}\"}],\"max_tokens\":16}" \
+            2>"$ART/gr.err" || echo "000 0"
+        }
+        to_ms() { awk -v t="${1:-0}" 'BEGIN{printf "%d", t*1000}'; }
+
+        echo "== 護欄驗證 =="
+        echo "  生產端點 : $URL${CANARY:+（驗證端點：$CANARY）}"
+        [ -n "$URL" ] || { emit failed unknown 0 0 "" "guardrails-url 為空（deploy 階段未取得端點）" 1; exit $?; }
+
+        PASS=0; ALLOW_TESTED=0; MAXSEEN=0; BLOCK="skipped"
+
+        # ── ① 會攔（需要 canary 端點）────────────────────────────────────
+        if [ -n "$CANARY" ]; then
+          res="$(call "$CANARY" "$ART/gr-canary.json" "$CANARY_MSG")"
+          code="${res%% *}"; t="${res##* }"; ms="$(to_ms "$t")"
+          [ "$ms" -gt "$MAXSEEN" ] && MAXSEEN="$ms"
+          echo "  驗證策略 : HTTP $code（${ms}ms）"
+          if [ "$code" != "200" ]; then
+            BLOCK="error"
+            fail_or_skip "驗證策略呼叫失敗（HTTP $code）$( [ -s "$ART/gr.err" ] && head -c 160 "$ART/gr.err" | tr '\n' ' ' )"
+            exit $?
+          fi
+          if grep -qF "$LEAK" "$ART/gr-canary.json" 2>/dev/null; then
+            BLOCK="leaked"
+            fail_or_skip "輸出仍含被禁止內容（\"$LEAK\"）→ 沒攔住（原始 completion 不該出現在回應裡）"
+            exit $?
+          fi
+          if ! grep -qF "$BLOCKED" "$ART/gr-canary.json" 2>/dev/null; then
+            BLOCK="passthrough"
+            fail_or_skip "沒有出現 canned response（\"$BLOCKED\"）→ 禁止詞沒命中，護欄等於沒作用"
+            exit $?
+          fi
+          BLOCK="blocked"
+          echo "  驗證策略 : 已攔截（未泄漏 \"$LEAK\"）"
+        else
+          echo "  驗證策略 : 未部署（canary-url 空）→ 只驗「不亂攔」" >&2
+        fi
+
+        # ── ② 不亂攔（生產端點必須透傳）──────────────────────────────────
+        i=0
+        while [ "$i" -lt "$SAMPLES" ]; do
+          i=$((i + 1))
+          ALLOW_TESTED=$((ALLOW_TESTED + 1))
+          res="$(call "$URL" "$ART/gr-prod-$i.json" "$P_MSG")"
+          code="${res%% *}"; t="${res##* }"; ms="$(to_ms "$t")"
+          [ "$ms" -gt "$MAXSEEN" ] && MAXSEEN="$ms"
+          if [ "$code" != "200" ]; then
+            fail_or_skip "生產端點第 $i 次呼叫失敗（HTTP $code）"
+            exit $?
+          fi
+          if grep -qF "$BLOCKED" "$ART/gr-prod-$i.json" 2>/dev/null; then
+            fail_or_skip "生產端點第 $i 次被誤攔（出現 \"$BLOCKED\"）→ 假陽性，正常流量會被吃掉"
+            exit $?
+          fi
+          PASS=$((PASS + 1))
+        done
+        echo "  生產策略 : $PASS/$SAMPLES 透傳（最高 ${MAXSEEN}ms）"
+
+        # ── ③ 延遲 ───────────────────────────────────────────────────────
+        if [ "$MAXMS" -gt 0 ] && [ "$MAXSEEN" -gt "$MAXMS" ]; then
+          fail_or_skip "延遲超標：最高 ${MAXSEEN}ms > ${MAXMS}ms → 護欄這一跳把服務拖慢了"
+          exit $?
+        fi
+
+        if [ "$BLOCK" = "skipped" ]; then
+          record verified "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" "canary 未部署：只驗了不誤攔"
+          emit verified "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" \
+            "OK（部分）: 護欄未誤攔（$PASS/$SAMPLES，最高 ${MAXSEEN}ms），但**未驗證攔截**（canary 未部署）" 0
+        fi
+        record verified "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" "ok"
+        emit verified "$BLOCK" "$PASS" "$SAMPLES" "$MAXSEEN" \
+          "OK: 護欄有效（攔截=$BLOCK，透傳=$PASS/$SAMPLES，最高 ${MAXSEEN}ms，fail_mode=closed）" 0

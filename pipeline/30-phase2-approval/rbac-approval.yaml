@@ -1,0 +1,78 @@
+# M3：人工門禁的權限劃分
+#
+# 兩個方向、兩組權限，刻意分開：
+#   ① Pipeline（SA pipeline-runner）→ 只能「讀」審批 ConfigMap
+#      （讀得到 decision 才能判斷；不能改，避免 Pipeline 自己批准自己）
+#   ② 審批者（Group model-approvers）→ 能「讀 + 寫」
+#      （寫 decision/approver/comment；這是人類的唯一動作）
+#
+# 為什麼不讓 Pipeline 有寫權限：
+#   若 SA 可寫，任何能改 Task 的人都能讓 Gate 自己批准自己 → 門禁失去意義。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: approval-gate-reader
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  # 外部審批 API 模式的 Bearer token（Task 的 approval-api-token-secret 參數）
+  #   刻意用 resourceNames 限縮到單一 Secret：Pipeline 只能讀這一個，不能翻其他 Secret。
+  #   若你用別的 Secret 名稱，記得同步改這裡。
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["approval-api-token"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: approval-gate-reader
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: approval-gate-reader
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines
+---
+# 審批者的權限：只給 configmaps 的讀寫，不給其他任何資源
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: model-approver
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+---
+# 綁到 Group（不是個人）：人員流動時只需調整 group membership，不必改 RBAC。
+# OpenShift 的 OIDC/LDAP group 名為 model-approvers 時自動生效；
+# 臨時驗證也可以直接把使用者加進來：
+#   oc adm policy add-role-to-user model-approver <user> -n modelops-pipelines
+# （add-role-to-user 會建立同名的 RoleBinding，效果等同這個 Group 綁定）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: model-approver
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: model-approver
+subjects:
+  - kind: Group
+    name: model-approvers
+    apiGroup: rbac.authorization.k8s.io

@@ -1,0 +1,76 @@
+# 反向驗證案例：發佈一個「Registry 裡不存在」的版本
+#
+# 目的：證明「沒有登記就進不了 MaaS」這道護欄真的有效，而不只是 L1 的假 oc。
+#
+# 期望結果（2026-11-23 定稿）：
+#   ① `verify-registry` **失敗**，日誌寫
+#        ERROR: Registry 有 opt-125m-sim 但沒有版本 v9 → 版本對不上就不該發佈
+#   ② `publish-maas` 的 TaskRun **根本不會建立**（Tekton 依 runAfter 短路）
+#   ③ 對外狀態不變：原本的 v1 仍在服務（不因為一次失敗的發佈而被動到）
+#
+# 用法：
+#   oc create -f pipeline/80-phase3-maas/pipelinerun-bad-version.yaml
+#   oc get taskrun -n modelops-pipelines -l tekton.dev/pipelineRun=<該 run> \
+#     -o custom-columns=NAME:.metadata.name,TASK:.metadata.labels.tekton\.dev/pipelineTask,STATUS:.status.conditions[0].reason
+#   # 應只有 verify-registry 一個，且為 Failed
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase3-maas-badver-
+  namespace: modelops-pipelines
+spec:
+  pipelineRef:
+    name: phase3-maas
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  timeouts:
+    pipeline: 15m
+  workspaces:
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 1Gi
+  params:
+    - name: model-name
+      value: "opt-125m-sim"
+    - name: model-namespace
+      value: "ai-staging"
+    # 故意指定一個不存在的版本
+    - name: model-version
+      value: "v9"
+
+    - name: registry-url
+      value: "https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: registry-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    - name: require-registry-entry
+      value: "true"
+
+    - name: gateway-url
+      value: ""
+    - name: maas-domain
+      value: ""
+    - name: maas-subjects
+      value: "group:modelops-consumers,user:admin"
+    - name: maas-tier
+      value: "basic"
+    - name: maas-rate-limit
+      value: "100"
+    - name: maas-required
+      value: "true"
+    - name: require-unauth-verified
+      value: "true"
+
+    - name: bundle-bucket
+      value: "modelops-artifacts"
+    - name: bundle-prefix
+      value: "runs"
+    - name: s3-secret-ns
+      value: "minio-dev"
+    - name: s3-secret-name
+      value: "minio-info"
+    - name: bundle-required
+      value: "false"

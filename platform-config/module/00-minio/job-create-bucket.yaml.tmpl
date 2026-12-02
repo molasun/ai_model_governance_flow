@@ -1,0 +1,60 @@
+# 建立 bucket 的一次性 Job（模板：${BUCKETS} 由 install_minio.sh 依需求代入）
+#
+# 與原測試版本的差異（都是實際踩到的問題）：
+#   1. mc mb --ignore-existing —— 重跑腳本時 bucket 已存在會 exit 1，讓 Job 假失敗
+#   2. 移除對 `oc` 與 admin ClusterRole 的依賴 —— 容器內不該有叢集管理權
+#   3. 以 mc alias 重試取代「輪詢 Pod ready」—— 直測 S3 端點比看 Pod 狀態準確
+#   4. 結束前 mc ls 列出 bucket —— Job log 即為可稽核的證據
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-create-bucket
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/name: minio
+    app.kubernetes.io/component: bucket-init
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: minio
+        app.kubernetes.io/component: bucket-init
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: create-buckets
+          image: ${MINIO_TOOLS_IMAGE}
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: minio-info
+          env:
+            - name: MC_CONFIG_DIR
+              value: /tmp
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              echo "等待 MinIO S3 端點可用：$AWS_S3_ENDPOINT"
+              for i in $(seq 1 60); do
+                if mc alias set m "$AWS_S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" >/dev/null 2>&1; then
+                  echo "S3 端點就緒（第 ${i} 次嘗試）"
+                  break
+                fi
+                sleep 2
+              done
+              mc alias set m "$AWS_S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" >/dev/null
+              for b in ${BUCKETS}; do
+                mc mb --ignore-existing "m/$b"
+              done
+              echo "--- 目前 bucket ---"
+              mc ls m
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi

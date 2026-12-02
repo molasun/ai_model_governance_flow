@@ -1,0 +1,95 @@
+# M1：Phase 1 Sandbox 的命名空間與 Pipeline 權限
+#
+# 為何獨立於 M0 的 rbac.yaml：
+#   M0 的 pipeline-runner 只在 modelops-pipelines 內有最小權限（不碰叢集資源）。
+#   M1 起 deploy-model 要真的在 ai-sandbox 建立 LLMInferenceService / MaaSModelRef，
+#   因此需要「該命名空間」的操作權限。刻意用 Role（namespace 級）而非 ClusterRole，
+#   維持最小權限：Pipeline 只能動 ai-sandbox，不能碰生產 llm / models-as-a-service。
+#
+# ⚠️ ai-sandbox 必須帶 maas.opendatahub.io/gateway-access: "true"
+#   （與 install_model.sh Step 2 一致）——否則 MaaSModelRef 的 HTTPRoute 掛不上 Gateway。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-sandbox
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    maas.opendatahub.io/gateway-access: "true"
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/generated-namespace: "true"
+---
+# Pipeline 在 ai-sandbox 內的操作權限（模擬 install_model.sh Step 3/4 的動作）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-model-deployer
+  namespace: ai-sandbox
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  # 模型本體與 MaaS 治理入口
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["llminferenceservices", "llminferenceservices/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["maas.opendatahub.io"]
+    resources: ["maasmodelrefs", "maasmodelrefs/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # 診斷/等待用（看 Pod 是否起來）
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "secrets"]
+    verbs: ["get", "list", "watch"]
+  # 沙箱明文橋（url-preference=bridge）：Service + 放 proxy.py 的 ConfigMap
+  #   為什麼需要：KServe 的 workload Service 只服務 TLS，憑證由叢集 service-ca 簽發，
+  #   EvalHub 的 garak provider 只能注入 env（不能掛 CA），所以需要一個明文入口。
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-model-deployer
+  namespace: ai-sandbox
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-model-deployer
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines
+---
+# ⚠️ namespace 是 cluster-scoped 資源：Role（namespace 級）給不了 get 權限。
+#   少了這個 ClusterRole，Task 裡的 `oc get namespace ai-sandbox` 會回 forbidden，
+#   若又被 2>&1 吞掉，就會誤判成「namespace 不存在」（2026-11-05 實際踩到）。
+#   這裡只給「讀取 namespace」的最小權限（get/list），不能建立/刪除命名空間。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pipeline-namespace-reader
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pipeline-namespace-reader
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pipeline-namespace-reader
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

@@ -1,0 +1,36 @@
+# M2：合規掃描（GATE 1）所需的權限
+#
+# 為何需要：
+#   掃描報告要落到 MinIO（S3），而 S3 端點與憑證在 Secret minio-dev/minio-info。
+#   pipeline-runner 預設只能在 modelops-pipelines / ai-sandbox 動作，
+#   因此要補一個「只讀 minio-dev 的 minio-info Secret」的權限。
+#
+# 刻意最小：只給 get 單一 Secret，不給 list（避免枚舉該命名空間所有 Secret）。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-minio-reader
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["minio-info"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-minio-reader
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-minio-reader
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

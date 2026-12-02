@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Observability 彙整入口（便利用途）
+#
+# ⚠️ 前置：Operator 由使用者**手動安裝**，本目錄不交付任何 Subscription。
+#    至少要有 loki-operator（CSV Succeeded），否則 01-usage-logging 的 LokiStack
+#    會以 `no matches for kind "LokiStack"` 失敗（清單見 README.md「前置」）。
+#
+# ⚠️ 正式請**逐階段／逐檔**套用：01-usage-logging 內部有順序依賴
+#    （MinIO Pod 就緒 → bucket Job 完成 → 才能建 LokiStack），kustomize 不保證順序也不會等待。
+#
+# 02-telemetry **刻意不收錄**：那兩個資源由 maas-controller 依 tenant 的
+# spec.telemetry.enabled 自動建立，手動 apply 會與 operator 互搶（見 02-telemetry/README.md）。
+#
+# 一次套用 = 01 + 03 全上：03 的 Secret 建在 kuadrant-system，
+# 沒有 Kuadrant（gateway 階段）會失敗；只想要 usage logging 請只套 01。
+resources:
+  - 01-usage-logging
+  - 03-limitador-redis

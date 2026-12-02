@@ -1,0 +1,18 @@
+# M0 基建驗證用的 PipelineRun 範例
+#
+# 用法：套用 rbac.yaml → echo-task.yaml → mock-pipeline.yaml 後，
+#   再套用本檔觸發一次 run，驗證整條鏈路。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: mock-pipeline-run
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: mock-pipeline
+  serviceAccountName: pipeline-runner
+  params:
+    - name: message
+      value: "hello-modelops-m0"

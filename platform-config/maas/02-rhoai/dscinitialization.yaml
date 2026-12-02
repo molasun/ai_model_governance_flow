@@ -1,0 +1,21 @@
+# DSCInitialization —— RHOAI 基礎初始化設定（OCP 4.22 + RHOAI 3.5）
+#
+# 治理說明：default-dsci 由 RHOAI operator 建立與管理，本檔為「配置覆蓋」（merge 語義，
+#           不刪除既有未列欄位）。**刻意不加 managed-by label**——此資源屬叢集核心配置，
+#           cleanup 絕不可刪除；亦不做自動還原（組件原狀未記錄）。
+#
+# monitoring: Managed 但「刻意省略 metrics/traces 配置」：
+#   填入該配置會觸發 operator 的 observability cascade（MonitoringStack/ThanosQuerier/
+#   Perses/tracing），需要 Tempo、OpenTelemetry、COO operators 先就緒。
+#   觀測性階段（07）安裝那些 operator 後才 patch 本 DSCI 加入 metrics/traces。
+apiVersion: dscinitialization.opendatahub.io/v2
+kind: DSCInitialization
+metadata:
+  name: default-dsci
+spec:
+  applicationsNamespace: redhat-ods-applications
+  monitoring:
+    managementState: Managed
+  trustedCABundle:
+    customCABundle: ""
+    managementState: Managed

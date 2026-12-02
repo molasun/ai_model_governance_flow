@@ -1,0 +1,15 @@
+# 治理設定：誰能用這個模型、用多少（平台維護，使用者不應修改）
+#
+# 對應模型：models/simulated/opt-125m.yaml
+# 渲染結果：
+#   MaaSAuthPolicy   models-as-a-service/opt-125m-sim-access
+#   MaaSSubscription models-as-a-service/opt-125m-sim-free
+#
+# 這個模型只為「驗證鏈路」而存在，因此開放給所有已認證使用者、額度刻意壓低。
+
+policy:
+  model: opt-125m-sim
+  tier: free                 # free = 100 tokens/min（內建）
+  groups:
+    - system:authenticated
+  users: []

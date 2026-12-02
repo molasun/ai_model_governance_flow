@@ -1,0 +1,34 @@
+# M1 觸發範例 —— 跑完整閉環（解析 → 部署 → 拆除）
+#
+# ⚠️ 用法注意：本檔用 generateName（每次執行自動產生唯一名稱），
+#   因此必須用 `oc create -f`，**不可用 `oc apply -f`**（apply 需要固定 name）。
+#     正確：oc create -f pipelinerun.yaml
+#     錯誤：oc apply -f pipelinerun.yaml   → resource name may not be empty
+#
+# 想「停在部署後觀察」：把 run-teardown 改成 "false" 後 create 一次。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase1-sandbox-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: phase1-sandbox
+  # ⚠️ 用 taskRunTemplate 指定 SA（頂層 serviceAccountName 在 Tekton v1 已 deprecated，
+  #   部分版本會被忽略 → 回退到預設 SA `pipeline` → 所有 oc 操作 forbidden）。
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      configMap:
+        name: model-definition
+  params:
+    - name: config-file
+      value: model.yaml
+    - name: run-teardown
+      value: "true"
+    # 是否註冊進 MaaS。只做評測／smoke test 時設 false（不建 MaaSModelRef）
+    - name: create-maasmodelref
+      value: "true"

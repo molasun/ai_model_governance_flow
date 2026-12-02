@@ -1,0 +1,79 @@
+# Phase 3 第一步的觸發範例：把「已登記」的模型版本發佈到 MaaS
+#
+# 前置（缺一項就會擋在 verify-registry 或 publish-maas 的前置檢查）：
+#   ① ai-staging 裡有 Ready=True 的 LLMInferenceService
+#   ② Model Registry 裡有 <model>（指定 model-version 時還要有該版本）
+#   ③ ai-staging 有 label maas.opendatahub.io/gateway-access=true
+#   ④ MaaS CRD 就緒（install_maas.sh 跑過）
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase3-maas-run-
+  namespace: modelops-pipelines
+spec:
+  pipelineRef:
+    name: phase3-maas
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  timeouts:
+    pipeline: 1h
+  workspaces:
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 1Gi
+  params:
+    - name: model-name
+      value: "opt-125m-sim"
+    - name: model-namespace
+      value: "ai-staging"
+    # 要發佈的 Registry 版本（Phase 2 用 model-version=v1 登記的話就填 v1）
+    - name: model-version
+      value: "v1"
+
+    # Registry：必須走 Route，且需要 Bearer token（與 EvalHub 同一把）
+    - name: registry-url
+      value: "https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: registry-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    # 正式環境 true：沒有登記就不發佈
+    - name: require-registry-entry
+      value: "true"
+
+    # MaaS 對外：路徑預設自動取自 LLMInferenceService.status.url
+    # （本叢集實測是 /ai-staging/opt-125m-sim；/llm/opt-125m-sim 會 503）
+    - name: gateway-url
+      value: ""                                   # 需要時才覆寫
+    - name: maas-domain
+      value: ""                                   # 僅在讀不到 status.url 時當 fallback
+    # 訂閱/策略的 owner。**必須包含「要用 key 的那個身份」**，否則：
+    #   /v1/subscriptions 不會列出這個訂閱 → 建 key 時只能選別的 → 呼叫我們的模型 403
+    #   （subscription xxx does not include model ai-staging/opt-125m-sim）
+    # 這裡同時放 group（給團隊）與 user（給目前的驗證者；`oc whoami` 的結果）
+    - name: maas-subjects
+      value: "group:modelops-consumers,user:admin"
+    - name: maas-tier
+      value: "basic"
+    - name: maas-rate-limit
+      value: "100"
+    - name: maas-required
+      value: "true"
+    # 嚴格模式：匿名呼叫必須拿到 401/403 才算成功（平台已修好，這次要驗「真的受保護」）
+    # 若只拿到 5xx/000 會失敗而不是記 published-unverified
+    - name: require-unauth-verified
+      value: "true"
+
+    # 審計包
+    - name: bundle-bucket
+      value: "modelops-artifacts"
+    - name: bundle-prefix
+      value: "runs"
+    - name: s3-secret-ns
+      value: "minio-dev"
+    - name: s3-secret-name
+      value: "minio-info"
+    - name: bundle-required
+      value: "false"

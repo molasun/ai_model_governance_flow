@@ -1,0 +1,158 @@
+# 範例 B：外部 llama32-fp8 的「注入憑據」橋（給護欄用）
+#
+# 為什麼需要橋（而不是直接指到 MaaS）：
+#   這版 NeMo（0.24）拿不到 API key：`api_key: env:VAR` 不解析、`OPENAI_API_KEY` 也不讀
+#   （實測 authorino 回 `no such key: identity`，等於沒帶 Authorization）。
+#   所以由一個小代理持有 MaaS key，對內提供**無鑑權**的 OpenAI 相容端點。
+#
+# 與 opt-125m 那個橋的差別：
+#   那個是 TCP 透傳（上游 KServe TLS，不需要 header）；這個是 HTTP 代理，**必須注入 Authorization**，
+#   所以用 python 的 urllib 轉發，而不是純 socket 轉發。
+#
+# 前置（人執行，金鑰不進 ConfigMap）：
+#   ./scripts/maas-key.sh create --name llama32-bridge --subscription llama32-fp8-free
+#   oc create secret generic llama32-maas-key -n ai-staging --from-literal=key='sk-oai-…'
+#
+# ⚠️ 現況（2026-11-25 實測）：外部後端回 **503（無健康上游）**，
+#    `MaaSModelRef` 的 Ready/RuntimeHealthy 只代表「配置正確」，不代表後端在服務。
+#    部署本橋不會讓後端變好；先用 `curl` 確認 200 再接護欄。
+#
+# 驗證：
+#   oc run t -n ai-staging --rm -i --restart=Never --image=curlimages/curl:latest -- \
+#     curl -s -m 120 -X POST http://llama32-bridge.ai-staging.svc.cluster.local:8080/v1/chat/completions \
+#       -H 'Content-Type: application/json' \
+#       -d '{"model":"llama32-fp8","messages":[{"role":"user","content":"say hi"}],"max_tokens":16}'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llama32-bridge
+  namespace: ai-staging
+  labels:
+    app: llama32-bridge
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+data:
+  proxy.py: |
+    import os, json, urllib.request, urllib.error
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    UPSTREAM = os.environ["UPSTREAM"].rstrip("/")   # 例：https://maas.../external-models/llama32-fp8/v1
+    KEY = os.environ["MAAS_KEY"]
+    TIMEOUT = int(os.environ.get("UP_TIMEOUT", "120"))
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _forward(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            req = urllib.request.Request(
+                UPSTREAM + self.path, data=body, method=method,
+                headers={"Content-Type": self.headers.get("Content-Type", "application/json"),
+                         "Authorization": "Bearer " + KEY},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                    data, code = r.read(), r.status
+                    ctype = r.headers.get("Content-Type", "application/json")
+            except urllib.error.HTTPError as e:
+                data, code = e.read(), e.code
+                ctype = e.headers.get("Content-Type", "application/json")
+            except Exception as e:
+                # 一定要回 502 並把原因帶出來，否則上層只看到空回應
+                data, code, ctype = str(e).encode(), 502, "text/plain"
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            self._forward("POST")
+
+        def do_GET(self):
+            self._forward("GET")
+
+        def log_message(self, fmt, *args):
+            print("%s %s" % (self.command, self.path), flush=True)
+
+    print("bridge 8080 -> %s" % UPSTREAM, flush=True)
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama32-bridge
+  namespace: ai-staging
+  labels:
+    app: llama32-bridge
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: guardrails-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llama32-bridge
+  template:
+    metadata:
+      labels:
+        app: llama32-bridge
+        governance.modelops/role: guardrails-backend
+    spec:
+      containers:
+        - name: bridge
+          image: quay.io/rhtw/tools:1.2.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              if command -v python3 >/dev/null 2>&1; then exec python3 /opt/proxy.py; fi
+              if command -v python   >/dev/null 2>&1; then exec python   /opt/proxy.py; fi
+              echo "ERROR: 需要 python3/python（鏡像內都沒有）" >&2; exit 1
+          env:
+            - name: UPSTREAM
+              value: "https://maas.apps.cluster-xcjsv.dyn.redhatworkshops.io/external-models/llama32-fp8/v1"
+            - name: MAAS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llama32-maas-key
+                  key: key
+            - name: UP_TIMEOUT
+              value: "120"
+          ports:
+            - containerPort: 8080
+              name: http
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /models
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: script
+              mountPath: /opt
+      volumes:
+        - name: script
+          configMap:
+            name: llama32-bridge
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama32-bridge
+  namespace: ai-staging
+  labels:
+    app: llama32-bridge
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  selector:
+    app: llama32-bridge
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

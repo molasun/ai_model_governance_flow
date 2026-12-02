@@ -1,0 +1,53 @@
+# M2 觸發範例 —— 完整 GATE 流程（掃描 → 部署 → 拆除）
+#
+# ⚠️ 用 oc create（generateName），不可用 oc apply。
+#
+# 想驗證「GATE 真的會擋」：
+#   把 max-high 改成 "0" 重跑 → 只要掃到任何 HIGH 就會在 compliance-scan 停止，
+#   deploy-model / teardown 都不會執行（這是 GATE 語義的核心驗證）。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase1-gated-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: phase1-sandbox-gated
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      configMap:
+        name: model-definition
+    # 註：emptyDir 吃節點磁碟（Trivy DB 約 1GB，通常夠）。
+    # 若改成 PVC / volumeClaimTemplate，storage 至少 8Gi，否則會 no space left on device。
+    - name: artifacts
+      emptyDir: {}
+  params:
+    - name: run-teardown
+      value: "true"
+    # ── 閾值（政策，維持嚴格）────────────────────────────────────────
+    # ghcr.io/llm-d/llm-d-inference-sim:v0.7.1（based on redhat 9.7）實測：
+    #   CRITICAL 10（全部有修補版本）、HIGH 148（可修補 133）
+    # 政策不放寬 → 超標時走下面的 waiver（例外），而不是把門檻調高。
+    - name: max-critical
+      value: "0"
+    - name: max-high
+      value: "999"
+    # GATE 只計「有修補版本」的漏洞；改 false 則全量計數（會因基礎映像既有 CVE 直接紅）
+    - name: count-fixable-only
+      value: "true"
+
+    # ── 例外（waiver）—— 四欄缺一即無效，到期自動失效 ────────────────
+    # 這是「對這個特定映像、這段時間」的顯式接受，不是通用門檻。
+    # 正解仍是升級 scan-image（上游重建後把這四欄清空）。
+    - name: waiver-id
+      value: "WAIVER-2026-011"
+    - name: waiver-approver
+      value: "platform-team@example.com"
+    - name: waiver-reason
+      value: "v0.7.1 基礎映像 redhat 9.7 未重建；10 個 CRITICAL 上游已有修補版本，等待 llm-d 釋出新映像"
+    - name: waiver-expires
+      value: "2026-12-31"

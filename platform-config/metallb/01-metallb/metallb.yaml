@@ -1,0 +1,12 @@
+# MetalLB CR —— 觸發 Operator 部署 controller / speaker
+# 前置：metallb-operator 的 CSV 已 Succeeded（由前置階段安裝，本模組不含 operator）
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識「本專案建立的資源」，
+#           缺少此 label 的同名資源會被 cleanup 保護（不刪除）
+apiVersion: metallb.io/v1beta1
+kind: MetalLB
+metadata:
+  name: metallb
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow

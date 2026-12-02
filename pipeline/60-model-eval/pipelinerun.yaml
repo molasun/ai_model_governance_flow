@@ -1,0 +1,80 @@
+# GuideLLM 評測觸發範例（非阻斷；只出報告，不擋流程）
+#
+# 2026-11-10 實測通過的參數（外部模型 llama32-fp8）：
+#   rps≈0.98  output_tps≈128  ttft≈84–106ms  itl≈10.1ms  Err=0
+#
+# 前置：
+#   1. 受測端點可從叢集內連到（本例直打上游 vLLM；若走 MaaS Gateway 需另給 api-key）
+#   2. EvalHub 已安裝（scripts/install_evalhub.sh），spec.providers 含 guidellm
+#   3. 兩個 Secret（都在 EvalHub job 的 namespace = evalhub）：
+#        # 受測端認證：key 必須叫 api-key
+#        PT=$(oc get secret llama32-api-key -n external-models -o jsonpath='{.data.api-key}' | base64 -d)
+#        oc create secret generic llama32-upstream-key -n evalhub --from-literal=api-key="$PT"
+#      EvalHub token（給 Task 呼叫 API；使用者 token 約 24h 會過期）：
+#        oc create secret generic evalhub-token -n modelops-pipelines \
+#          --from-literal=token="$(oc whoami -t)"
+#
+# ⚠️ 用 oc create（generateName），不可用 oc apply。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: model-eval-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: model-eval
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi # 只放報告/摘要，2Gi 足夠（不像 trivy 需要 8Gi）
+  params:
+    # ── 受測模型 ────────────────────────────────────────────────────
+    - name: model-name
+      value: llama32-fp8
+    # 外部模型沒有 LLMInferenceService，必須直接給端點 + 明確 model id
+    - name: target-url
+      value: "https://llama-32-fp8-ai501.apps.ocp.7gtzr.sandbox3759.opentlc.com/v1"
+    - name: target-scheme
+      value: ""
+    - name: model-namespace
+      value: ""
+    - name: model-id
+      value: "llama32-fp8"          # 上游 /v1/models 回報的 id（注意沒有連字號）
+    - name: model-auth-secret
+      value: "llama32-upstream-key" # 在 evalhub ns，key=api-key；Task 只傳名字
+    # 合成資料的 tokenizer。留空會退回 gpt2 → 亂碼 prompt → 請求全 err。
+    # meta-llama/* 是 gated repo，未設 hf-token 會 Data deserialization failed。
+    - name: processor
+      value: "unsloth/Llama-3.2-3B-Instruct"
+    # ── EvalHub ────────────────────────────────────────────────────
+    - name: evalhub-url
+      value: "https://evalhub-evalhub.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: evalhub-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    - name: tenant-ns
+      value: evalhub
+    # ── 負載（冒煙級；容量評估請調高 rate 或改 concurrent/throughput）──
+    - name: benchmark-id
+      value: constant
+    - name: profile
+      value: constant            # 注意：參數要走 benchmarks[].parameters，不是 config
+    - name: rate
+      value: "1"
+    - name: max-seconds
+      value: "60"
+    - name: max-requests
+      value: "60"
+    # adapter 映像 6.6GB，冷啟動可能數分鐘；逾時只記 state=timeout，不自動取消 job
+    - name: timeout-minutes
+      value: "15"
+    # 非阻斷：即使 EvalHub 失敗也不讓 run 失敗（只記錄 state）
+    - name: benchmark-required
+      value: "false"

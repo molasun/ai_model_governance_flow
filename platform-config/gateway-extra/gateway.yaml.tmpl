@@ -1,0 +1,57 @@
+# 第二個 Gateway（observability 入口）模板
+#
+# 與 maas-default-gateway 的差異：
+#   - name: obs-gateway（獨立名稱 → 獨立 Service → 獨立 IP）
+#   - hostname: ${OBS_HOSTNAME}（如 obs.<CLUSTER_DOMAIN>，獨立於 maas.*）
+#   - parametersRef 指向 obs-gateway-options（獨立資源 ConfigMap）
+#   - gatewayClassName 仍用 openshift-default（共享平台 GatewayClass，不需新建）
+#
+# ⚠️ 渲染變數：
+#   ${OBS_HOSTNAME}：obs.<CLUSTER_DOMAIN>，例 obs.apps.cluster-xxxx.dyn.redhatworkshops.io
+#   ${CERT_NAME}   ：ingresscontroller default 的 defaultCertificate.name（預設 router-certs-default）
+#
+# 前置：obs-gateway-options（ConfigMap）與 obs-pool（IPAddressPool）必須先存在。
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: obs-gateway
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+  annotations:
+    opendatahub.io/managed: "false"
+    security.opendatahub.io/authorino-tls-bootstrap: "true"
+spec:
+  gatewayClassName: openshift-default
+  infrastructure:
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: obs-gateway-options
+  listeners:
+    - name: http
+      hostname: ${OBS_HOSTNAME}
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              maas.opendatahub.io/gateway-access: "true"
+    - name: https
+      hostname: ${OBS_HOSTNAME}
+      port: 443
+      protocol: HTTPS
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              maas.opendatahub.io/gateway-access: "true"
+      tls:
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: ${CERT_NAME}
+        mode: Terminate

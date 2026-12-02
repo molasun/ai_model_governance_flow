@@ -1,0 +1,58 @@
+# M0 基建：Pipeline 執行所需的 ServiceAccount + 最小 RBAC
+#
+# Tekton 的 PipelineRun 以 ServiceAccount 執行 task pod；M0 的 echo-task
+# 不碰叢集資源，只需最小權限。這裡預先建立：
+#   - Namespace modelops-pipelines（本專案 Pipeline 統一跑在此 ns）
+#   - ServiceAccount pipeline-runner
+#   - Role / RoleBinding（最小：後續 M1 deploy-model 會呼叫 oc，到時再擴充權限）
+#
+# 後續 M1 起，deploy-model / teardown 會呼叫 install_model.sh（內部用 oc），
+# 那時需再補「該 ns 的 resource 管理權限」到 pipeline-runner；M0 先保持最小。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    opendatahub.io/dashboard: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipeline-runner
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+---
+# M0 最小權限：task pod 需要在同 ns 內讀取 taskrun/pipelinerun 狀態
+# （Tekton 內部會用到），並可建立/讀取 pod 日誌。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-runner
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["tekton.dev"]
+    resources: ["taskruns", "pipelineruns", "taskruns/status", "pipelineruns/status"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-runner
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

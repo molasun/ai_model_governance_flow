@@ -1,0 +1,92 @@
+# resolve-model —— Phase 1 第一步：解析模型定義
+#
+# 職責：從「模型定義來源」（M1 用 ConfigMap workspace，日後可換 S3 / git）
+#   解析出 name / mode / namespace，輸出為 taskResults 供下游使用。
+#
+# 為何要這一步（而不是直接把參數傳給 deploy）：
+#   1. 把「模型從哪來」與「怎麼部署」解耦 —— 換來源只改這個 Task
+#   2. 提早驗證模型定義的必填欄位，錯誤在第一步就爆，不用等部署失敗
+#   3. 原版 ModelOps 的 resolve-model 就是這個職責（含來源類型判斷）
+#
+# M1 刻意限制：只解析 simulated 模式（內部的 internal 模式需 GPU，external 需上游端點，
+#   都留待後續里程碑）。遇到非 simulated 會明確失敗，避免默默跑錯模式。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: resolve-model
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 解析模型定義檔，輸出 name / mode / namespace
+  workspaces:
+    - name: model-src
+      description: 掛載模型定義（ConfigMap workspace 或 PVC）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+      description: 模型定義檔在 workspace 內的檔名
+    - name: allowed-modes
+      type: string
+      default: "simulated"
+      description: 允許的 mode（逗號分隔）；M1 只支援 simulated
+  results:
+    - name: model-name
+      description: 模型名稱（驅動所有衍生資源命名）
+    - name: model-mode
+      description: 部署模式（simulated / internal / external）
+    - name: model-namespace
+      description: 目標命名空間
+  steps:
+    - name: parse
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        f="$(workspaces.model-src.path)/$(params.config-file)"
+        if [ ! -f "$f" ]; then
+          echo "ERROR: 找不到模型定義檔：$f" >&2
+          echo "  workspace 內容：" >&2
+          ls -la "$(workspaces.model-src.path)" >&2 || true
+          exit 1
+        fi
+        echo "== 模型定義：$f =="
+        cat "$f"
+
+        # 解析（模型定義結構固定：model.<key> 為兩個空白縮排）
+        get_val() {
+          awk -v k="$1" '
+            $0 ~ "^  " k ":" { sub("^  " k ":[ ]*", ""); gsub(/^"|"$/, ""); print; exit }
+          ' "$f"
+        }
+        model_name="$(get_val name)"
+        model_mode="$(get_val mode)"
+        # namespace 位於 model.exposure.namespace（四空白縮排）
+        model_ns="$(awk '
+          /^  exposure:/         { inexp=1; next }
+          inexp && /^    [a-z]/ && !/^    namespace:/ { inexp=0 }
+          inexp && /^    namespace:/ { sub(/^    namespace:[ ]*/, ""); gsub(/^"|"$/, ""); print; exit }
+        ' "$f")"
+
+        echo ""
+        echo "解析結果：name='${model_name}' mode='${model_mode}' namespace='${model_ns}'"
+
+        # 必填檢查
+        [ -z "$model_name" ] && { echo "ERROR: model.name 為必填且不可為空" >&2; exit 1; }
+        [ -z "$model_mode" ] && { echo "ERROR: model.mode 為必填且不可為空" >&2; exit 1; }
+        [ -z "$model_ns" ]   && { echo "ERROR: model.exposure.namespace 為必填（M1 不套用預設值，避免誤部署到生產 ns）" >&2; exit 1; }
+
+        # mode 白名單（M1 只允許 simulated）
+        if ! printf ',%s,' "$(params.allowed-modes)" | grep -q ",${model_mode},"; then
+          echo "ERROR: mode=${model_mode} 不在允許清單（$(params.allowed-modes)）內" >&2
+          echo "  M1 只支援 simulated（CPU 模擬器，無需 GPU）；internal 需 GPU，external 需上游端點。" >&2
+          exit 1
+        fi
+
+        printf '%s' "$model_name" > "$(results.model-name.path)"
+        printf '%s' "$model_mode" > "$(results.model-mode.path)"
+        printf '%s' "$model_ns"   > "$(results.model-namespace.path)"
+        echo ""
+        echo "已輸出 taskResults：model-name / model-mode / model-namespace"

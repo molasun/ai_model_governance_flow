@@ -1,0 +1,58 @@
+# LokiStack —— MaaS usage logging 的日誌儲存（`oc get lokistack -n redhat-ods-monitoring`）
+#
+# 誰在用：MaaS 的 usage logging（模型呼叫記錄）以 OTLP 送到 Loki，
+#         再由 Gateway 的 TelemetryPolicy 標上 model / subscription 等標籤（見 ../02-telemetry）。
+#
+# ⚠️ 沒有 LokiStack 只會失去 usage logging（用量/計費視圖），
+#    MaaS API / Gateway / 授權流程完全不受影響。
+#
+# 前置（缺一不可）：
+#   1. loki-operator 已**手動安裝**且 CSV Succeeded（openshift-operators-redhat，見 ../README.md）
+#   2. Secret minio-secret 存在且 bucket 已建立（minio.yaml + secret-minio-s3.yaml）
+#   3. 有可用的 StorageClass（本檔由腳本渲染 ${STORAGE_CLASS}）
+#
+# ⚠️ 本檔是模板（.tmpl），**不能直接 oc apply**：`spec.storageClassName` 是 CRD 必填，
+#    省略會被 API server 以 `spec.storageClassName: Required value` 拒絕（loki-operator 6.x 實測）。
+#    渲染方式：
+#      sed -e 's|${STORAGE_CLASS}|ocs-external-storagecluster-ceph-rbd|g' \
+#        lokistack.yaml.tmpl | oc apply -f -
+#    或用 scripts/install_observe.sh（預設取叢集 default StorageClass，可用 --storage-class 覆寫）。
+apiVersion: loki.grafana.com/v1
+kind: LokiStack
+metadata:
+  name: usage
+  namespace: redhat-ods-monitoring
+  labels:
+    app.kubernetes.io/part-of: maas-observability
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  managementState: Managed
+  # 1x.demo = 單節點、最小資源，**僅供 demo/驗證**；生產請改 1x.small 以上並確認資源與 PVC 容量
+  size: 1x.demo
+  # 必填：Loki 的物件儲存 PVC 用的 StorageClass
+  # （ODF/OCS：ocs-external-storagecluster-ceph-rbd；AWS：gp3-csi）
+  storageClassName: ${STORAGE_CLASS}
+  storage:
+    schemas:
+      - effectiveDate: "2024-10-01"
+        version: v13
+    secret:
+      # static = 直接讀 Secret 內的 access_key_id/access_key_secret（不用 STS/IRSA）
+      credentialMode: static
+      name: minio-secret
+      type: s3
+  # MaaS 的 usage logging 走 OTLP；這些 resource attribute 會變成 Loki stream label
+  # 少了它們，日誌仍會寫入，但無法依 model / subscription 聚合用量
+  limits:
+    global:
+      otlp:
+        streamLabels:
+          resourceAttributes:
+            - name: service.name
+            - name: subscription
+            - name: model
+            - name: response_type
+            - name: kubernetes_namespace_name
+  tenants:
+    # openshift-logging 模式：tenant 由叢集日誌的 RBAC/namespace 對應產生
+    mode: openshift-logging

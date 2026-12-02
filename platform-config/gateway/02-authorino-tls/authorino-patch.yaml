@@ -1,0 +1,19 @@
+# Authorino CR 的 merge patch 片段（不是完整資源，無 apiVersion/kind）
+# 用途：開啟 TLS listener，並引用 OpenShift 自動簽發的憑證 Secret
+#
+# 套用方式（由 install_gateway.sh 執行，須在 authorino-server-cert Secret 生成後）：
+#   oc patch authorino <name> -n kuadrant-system --type=merge --patch-file <本檔案>
+#
+# 歸屬標記（governance.modelops/modified-by）：
+#   - 這是對「既有資源」的修改，不能用 managed-by label（cleanup 會誤刪整個資源）
+#   - cleanup 據此 annotation 判斷「這個欄位是我改的」→ 還原（移除 spec.listener.tls + 本 annotation）
+#   - 判斷採「annotation 優先 + certSecretRef == authorino-server-cert 特徵兜底」雙保險
+metadata:
+  annotations:
+    governance.modelops/modified-by: ai-model-governance-flow
+spec:
+  listener:
+    tls:
+      enabled: true
+      certSecretRef:
+        name: authorino-server-cert

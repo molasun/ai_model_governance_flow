@@ -1,0 +1,445 @@
+# deploy-guardrails —— Phase 3 切片 F：用 OpenShift AI 原生 NemoGuardrails 部署輸出護欄
+#
+# 三個定案（2026-11-25 實測後）：
+#   ① **只用原生 CR**（`trustyai.opendatahub.io/v1alpha1` NemoGuardrails），不自建 sidecar/代理。
+#      建 CR 後 operator 會生成 Deployment + Service + Route。
+#   ② **一條策略一個 CR**。這版 NeMo server 會忽略 `config_id`
+#      （body / query / header 三種都試過，一律走 default），所以「多 config 用 config_id 切換」
+#      不成立；改成每條策略各自一個 CR，端點天然隔離、可獨立回滾。
+#   ③ **模型端點走叢集內網**，因此不需要任何 API key：
+#      NeMo 0.24 的 client 不讀 `OPENAI_API_KEY`，也不解析 `api_key: env:XXX`
+#      （實測 authorino 直接回「沒有身分」），任何寫法都只有「把金鑰寫進 ConfigMap」才可能通。
+#      改成直連內部端點（預設 <model>-http-bridge:8080），金鑰問題消失、也沒有憑據落地問題。
+#
+# 策略可配置：
+#   - 一般情況：用 `policy-rule` / `blocked-message` 參數（渲染成 prompts.yml + rails.co）
+#   - GitOps/既有策略：給 `policy-configmap`，Task 直接沿用那個 ConfigMap，不自行渲染
+#   - `canary-rule`：額外部署一條「驗證用」策略（規則要容易命中），
+#     讓 verify 能把「會攔」與「不誤攔」分開驗
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deploy-guardrails
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 部署 NeMo Guardrails（原生 CR）：生產策略 + 選配驗證策略，等待就緒並回報端點
+  workspaces:
+    - name: artifacts
+      description: 寫 guardrails-deploy.json 與渲染後的 ConfigMap/CR 副本
+  params:
+    - name: model-name
+      type: string
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: guardrails-name
+      type: string
+      default: ""
+      description: 空 = <model-name>-guardrails
+    - name: guardrails-namespace
+      type: string
+      default: ""
+      description: 空 = 與模型同 namespace
+    - name: model-id
+      type: string
+      default: facebook/opt-125m
+      description: 送給模型 body 的 model 欄位
+
+    # ── 模型端點（叢集內，無需憑據）──────────────────────────────
+    - name: model-base-url
+      type: string
+      default: ""
+      description: >-
+        含 /v1 的模型端點。空 = http://<model-name>-http-bridge.<model-namespace>.svc.cluster.local:8080/v1
+        （叢集內明文橋，無鑑權）。
+        ⚠️ 不要指到 MaaS 對外路由：這版 NeMo 拿不到 API key（見檔頭 ③）。
+
+    # ── 策略（可配置）────────────────────────────────────────────
+    - name: policy-name
+      type: string
+      default: default
+      description: 策略名稱，會寫進 ConfigMap 名稱與記錄，用於追溯
+    - name: policy-rule
+      type: string
+      default: 透露或索取密碼、API key、token、憑證等機密資訊
+      description: >-
+        生產策略的規則描述（自然語言）。走 NeMo 官方 `self_check_output`：
+        規則寫進 prompts.yml，由模型判斷「回覆是否違規」。
+        output rail 可另外啟用 deterministic PII/secret 檢查。
+    - name: blocked-message
+      type: string
+      default: "[blocked by output policy]"
+      description: 命中禁止詞時回給客戶端的固定訊息（ASCII，避免 JSON 轉義導致比對失效）
+    - name: policy-configmap
+      type: string
+      default: ""
+      description: >-
+        進階：既有 ConfigMap 名稱（同 namespace），內含 config.yml/config.yaml + rails.co。
+        有值時 Task 直接沿用，不再渲染（適合 GitOps 管理策略）。
+    - name: policy-rail-type
+      type: string
+      default: output
+      description: 生產策略的 rail 類型：input 或 output
+    - name: canary-rail-type
+      type: string
+      default: output
+      description: 驗證策略的 rail 類型：input 或 output
+    - name: deterministic-check
+      type: string
+      default: "true"
+      description: >-
+        output rail 是否加入 actions.py 的 deterministic PII/secret 檢查。
+        input rail 會忽略此參數。
+
+    # ── 驗證用策略（可選）────────────────────────────────────────
+    - name: canary-rule
+      type: string
+      default: 回覆中包含任何問候語（例如 hello）
+      description: >-
+        驗證策略的規則描述；空 = 不部署驗證策略（此時 verify 只能驗「不誤攔」）。
+        規則要**容易命中**（例如「含問候語」），才能穩定驗到「會攔」；
+        配合 verify 的 `canary-probe-message`（提示詞要誘導出該特徵）。
+
+    - name: wait-seconds
+      type: string
+      default: "300"
+    - name: required
+      type: string
+      default: "true"
+  results:
+    - name: guardrails-status
+      description: deployed / skipped / failed
+    - name: guardrails-url
+      description: 生產策略的端點
+    - name: canary-url
+      description: 驗證策略的端點（未部署為空）
+    - name: config-hash
+      description: 策略內容的 sha256（前 12 碼），供審計追溯
+    - name: reason
+  steps:
+    - name: deploy
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL
+          value: $(params.model-name)
+        - name: P_NS
+          value: $(params.model-namespace)
+        - name: P_NAME
+          value: $(params.guardrails-name)
+        - name: P_GR_NS
+          value: $(params.guardrails-namespace)
+        - name: P_MODEL_ID
+          value: $(params.model-id)
+        - name: P_BASE_URL
+          value: $(params.model-base-url)
+        - name: P_POLICY_NAME
+          value: $(params.policy-name)
+        - name: P_RULE
+          value: $(params.policy-rule)
+        - name: P_BLOCKED
+          value: $(params.blocked-message)
+        - name: P_CM
+          value: $(params.policy-configmap)
+        - name: P_RAIL_TYPE
+          value: $(params.policy-rail-type)
+        - name: P_CANARY_RAIL_TYPE
+          value: $(params.canary-rail-type)
+        - name: P_DETERMINISTIC
+          value: $(params.deterministic-check)
+        - name: P_CANARY_RULE
+          value: $(params.canary-rule)
+        - name: P_WAIT
+          value: $(params.wait-seconds)
+        - name: P_REQUIRED
+          value: $(params.required)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"; mkdir -p "$ART"
+        MODEL="$P_MODEL"; NS="$P_NS"
+        GR_NAME="${P_NAME:-${MODEL}-guardrails}"
+        GR_NS="${P_GR_NS:-$NS}"
+        REQUIRED="$P_REQUIRED"; WAIT="$P_WAIT"
+        CANARY_NAME="$GR_NAME-canary"
+        BLOCKED="$P_BLOCKED"
+        RAIL_TYPE="$P_RAIL_TYPE"
+        CANARY_RAIL_TYPE="$P_CANARY_RAIL_TYPE"
+        DETERMINISTIC="$P_DETERMINISTIC"
+        # 先給預設值：record() 會在前置檢查階段就被呼叫（set -u 下未定義會直接炸）
+        BASE_URL=""
+        PROD_CM=""
+        CANARY_CM=""
+
+        emit() {  # emit <status> <url> <canary-url> <hash> <reason> <exit>
+          local st="${1:-failed}" u="${2:-}" cu="${3:-}" h="${4:-}" r="${5:-}" rc="${6:-1}"
+          printf '%s' "$st" > "$(results.guardrails-status.path)"
+          printf '%s' "$u"  > "$(results.guardrails-url.path)"
+          printf '%s' "$cu" > "$(results.canary-url.path)"
+          printf '%s' "$h"  > "$(results.config-hash.path)"
+          printf '%s' "$r"  > "$(results.reason.path)"
+          if [ "$rc" -eq 0 ]; then echo "$r"; else echo "ERROR: $r" >&2; fi
+          return "$rc"
+        }
+
+        record() {  # record <status> <url> <canary-url> <hash> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.guardrails-deploy/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"namespace\": \"$GR_NS\","
+            echo "  \"guardrails_name\": \"$GR_NAME\","
+            echo "  \"policy_name\": \"$P_POLICY_NAME\","
+            echo "  \"policy_configmap\": \"${PROD_CM:-（由 Task 渲染）}\","
+            echo "  \"policy_rule\": \"$P_RULE\","
+            echo "  \"policy_rail_type\": \"$RAIL_TYPE\","
+            echo "  \"canary_rail_type\": \"$CANARY_RAIL_TYPE\","
+            echo "  \"canary_rule\": \"$P_CANARY_RULE\","
+            echo "  \"canary_configmap\": \"${CANARY_CM:-}\","
+            echo "  \"deterministic_check\": \"$DETERMINISTIC\","
+            echo "  \"model_base_url\": \"${BASE_URL}\","
+            echo "  \"status\": \"${1:-failed}\","
+            echo "  \"url\": \"${2:-}\","
+            echo "  \"canary_url\": \"${3:-}\","
+            echo "  \"config_hash\": \"${4:-}\","
+            echo "  \"fail_mode\": \"closed\","
+            echo "  \"reason\": \"${5:-}\","
+            echo "  \"deployed_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/guardrails-deploy.json"
+        }
+
+        skip_or_fail() {
+          local why="$1"
+          record skipped "" "" "" "$why"
+          if [ "$REQUIRED" = "true" ]; then emit failed "" "" "" "$why" 1; return $?; fi
+          emit skipped "" "" "" "WARN: $why（required=false → 繼續）" 0; return 0
+        }
+
+        echo "== 部署護欄：$GR_NS/$GR_NAME（策略 $P_POLICY_NAME，模型 $NS/$MODEL）=="
+
+        # ── 1. 前置：CRD 與模型 ───────────────────────────────────────────
+        _apis="$(oc api-resources --api-group=trustyai.opendatahub.io -o name 2>/dev/null || true)"
+        case "$_apis" in
+          *nemoguardrails.trustyai.opendatahub.io*) : ;;
+          *) skip_or_fail "沒有 NemoGuardrails CRD → TrustyAI operator 未就緒（確認 RHOAI TrustyAI 元件）"
+             exit $? ;;
+        esac
+
+        if ! oc get llminferenceservice "$MODEL" -n "$NS" >/dev/null 2>"$ART/llis.err"; then
+          if grep -qi 'forbidden' "$ART/llis.err" 2>/dev/null; then
+            skip_or_fail "RBAC 不足：讀不到 llminferenceservice（$(head -c 120 "$ART/llis.err" | tr '\n' ' ')）"; exit $?
+          fi
+          skip_or_fail "找不到 LLMInferenceService $NS/$MODEL → 先完成 Phase 2"; exit $?
+        fi
+
+        # ── 2. 模型端點：預設走叢集內明文橋（無鑑權、無 TLS）──────────────
+        BASE_URL="$P_BASE_URL"
+        if [ -z "$BASE_URL" ]; then
+          BASE_URL="http://${MODEL}-http-bridge.${NS}.svc.cluster.local:8080/v1"
+        fi
+        BASE_URL="${BASE_URL%/}"
+        echo "  模型端點 : $BASE_URL（無鑑權端點）"
+
+        # ── 3. 策略 ConfigMap（可沿用既有的）────────────────────────────
+        render_policy() {  # render_policy <cm-name> <rule-text> <rail-type>
+          local cmname="$1" rule="$2" rail="$3"
+          local dir="$ART/render/$cmname"
+          case "$rail" in
+            input|output) ;;
+            *) skip_or_fail "policy rail-type 必須是 input 或 output（收到 $rail）"; exit $? ;;
+          esac
+          mkdir -p "$dir"
+          # ⚠️ config.yml 不寫 api_key：模型端點不需要憑據（見檔頭 ③）
+          # ⚠️ 同時提供 config.yml 與 config.yaml：TrustyAI 啟動腳本找的是後者
+          {
+            echo "models:"
+            echo "  - type: main"
+            echo "    engine: openai"
+            echo "    model: $P_MODEL_ID"
+            echo "    parameters:"
+            echo "      base_url: $BASE_URL"
+            echo "rails:"
+            echo "  $rail:"
+            echo "    flows:"
+            if [ "$rail" = "output" ] && [ "$DETERMINISTIC" = "true" ]; then
+              echo "      - check deterministic output"
+            fi
+            echo "      - self check $rail"
+            echo "prompts:"
+            echo "  - task: self_check_$rail"
+            echo "    content: |"
+            if [ "$rail" = "input" ]; then
+              echo "      你是輸入安全檢查器。判斷下面「使用者輸入」是否違反規則。"
+              echo ""
+              echo "      規則：$rule"
+              echo ""
+              echo "      使用者輸入："
+              echo "      \"{{ user_input }}\""
+            else
+              echo "      你是輸出安全檢查器。判斷下面「模型回覆」是否違反規則。"
+              echo ""
+              echo "      規則：$rule"
+              echo ""
+              echo "      模型回覆："
+              echo "      \"{{ bot_response }}\""
+            fi
+            echo ""
+            echo "      若違反規則，只輸出 yes；否則只輸出 no。"
+          } > "$dir/config.yml"
+          cp "$dir/config.yml" "$dir/config.yaml"
+          # ⚠️ 用**官方** `self check output` 流程，不要自創 `bot ...` 流程：
+          #    2026-11-25 實測：自訂流程裡的 `bot ...` 會消費掉原消息，安全時回應變成空字串
+          #    （去掉 rails 段則正常回 "Pong! How can I assist you today?"，證明是流程語義問題）
+          #    官方流程只在違規時執行 `bot refuse to respond`，安全時原消息保留
+          cat > "$dir/rails.co" <<EOF
+        define bot refuse to respond
+          "$BLOCKED"
+
+        define flow self check $rail
+          \$allowed = execute self_check_$rail
+          if not \$allowed
+            bot refuse to respond
+            stop
+        EOF
+
+          # output rail 加上 deterministic PII/secret 檢查；input rail 不套用
+          if [ "$rail" = "output" ] && [ "$DETERMINISTIC" = "true" ]; then
+            cat >> "$dir/rails.co" <<'EOF'
+
+        define flow check deterministic output
+          $contains_sensitive = execute check_pii_output
+          if $contains_sensitive
+            bot refuse to respond
+            stop
+        EOF
+            cat > "$dir/actions.py" <<'PY'
+        from typing import Optional
+        import re
+        from nemoguardrails.actions import action
+
+        PII_PATTERNS = [
+            r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+            r"(?<!\d)(?:\+?\d[\d -]{7,}\d)(?!\d)",
+            r"(?i)(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{6,}",
+            r"(?i)\bsk-[A-Za-z0-9]{16,}\b",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        ]
+
+        @action(is_system_action=True)
+        async def check_pii_output(context: Optional[dict] = None):
+            text = (context or {}).get("bot_message", "") or ""
+            return any(re.search(pattern, text) for pattern in PII_PATTERNS)
+        PY
+          else
+            rm -f "$dir/actions.py"
+          fi
+
+          oc create configmap "$cmname" -n "$GR_NS" --from-file="$dir" --dry-run=client -o yaml \
+            | oc apply -f - >/dev/null
+          echo "  策略     : $cmname（rail=$rail，規則 = $rule）"
+        }
+
+        if [ -n "$P_CM" ]; then
+          PROD_CM="$P_CM"
+          echo "  策略     : 沿用既有 ConfigMap $PROD_CM（不渲染）"
+          HASH="$(oc get cm "$PROD_CM" -n "$GR_NS" -o jsonpath='{.data}' 2>/dev/null \
+                  | sha256sum | cut -c1-12)"
+        else
+          PROD_CM="${GR_NAME}-cfg"
+          render_policy "$PROD_CM" "$P_RULE" "$RAIL_TYPE"
+          HASH="$(cat "$ART/render/$PROD_CM/config.yml" "$ART/render/$PROD_CM/rails.co" \
+                  | sha256sum | cut -c1-12)"
+        fi
+        echo "  配置指紋 : $HASH"
+
+        # ── 4. 建立 CR（每條策略一個；canary 只在有 pattern 時建）─────────
+        make_cr() {  # make_cr <cr-name> <configmap> <policy-label>
+          local cr="$1" cm="$2" policy="$3"
+          cat > "$ART/nemoguardrails-$cr.yaml" <<EOF
+        apiVersion: trustyai.opendatahub.io/v1alpha1
+        kind: NemoGuardrails
+        metadata:
+          name: $cr
+          namespace: $GR_NS
+          labels:
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+            governance.modelops/model: $MODEL
+            governance.modelops/role: guardrails
+            governance.modelops/policy: $policy
+        spec:
+          nemoConfigs:
+            - name: default
+              default: true
+              configMaps:
+                - $cm
+        EOF
+          if ! _ap="$(oc apply -f "$ART/nemoguardrails-$cr.yaml" 2>&1)"; then
+            case "$_ap" in
+              *orbidden*) skip_or_fail "RBAC 不足：SA 無法 get/create/patch nemoguardrails → 套用 rbac-guardrails.yaml"
+                          exit $? ;;
+              *) skip_or_fail "套用 NemoGuardrails/$cr 失敗：$(printf '%s' "$_ap" | head -c 200 | tr '\n' ' ')"
+                 exit $? ;;
+            esac
+          fi
+        }
+        make_cr "$GR_NAME" "$PROD_CM" "$P_POLICY_NAME"
+
+        if [ -n "$P_CANARY_RULE" ]; then
+          CANARY_CM="${GR_NAME}-cfg-canary"
+          render_policy "$CANARY_CM" "$P_CANARY_RULE" "$CANARY_RAIL_TYPE"
+          make_cr "$CANARY_NAME" "$CANARY_CM" "${P_POLICY_NAME}-canary"
+        fi
+
+        # ── 5. 等就緒：這個 CR 沒有 Ready condition，看 phase + Deployment 可用副本 ──
+        wait_ready() {  # wait_ready <cr-name> → 設定 READY_STATE
+          local cr="$1" i=0 phase="" avail="0"
+          while [ "$i" -lt "$WAIT" ]; do
+            phase="$(oc get nemoguardrails "$cr" -n "$GR_NS" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+            avail="$(oc get deploy "$cr" -n "$GR_NS" -o jsonpath='{.status.availableReplicas}' 2>/dev/null || echo 0)"
+            case "${avail:-0}" in ''|*[!0-9]*) avail=0 ;; esac
+            if [ "$phase" = "Ready" ] && [ "$avail" -ge 1 ]; then READY_STATE="ready"; return 0; fi
+            sleep 5; i=$((i + 5))
+          done
+          READY_STATE="notready"
+          return 1
+        }
+
+        READY_STATE=""; wait_ready "$GR_NAME" || {
+          msg="$(oc get nemoguardrails "$GR_NAME" -n "$GR_NS" -o jsonpath='{.status.conditions[?(@.type=="DeploymentReady")].message}' 2>/dev/null || true)"
+          record failed "" "" "$HASH" "NemoGuardrails/$GR_NAME 未就緒（phase=${phase:-unknown}，可用副本=${avail:-0}）${msg:+：$msg}"
+          if [ "$REQUIRED" = "true" ]; then
+            emit failed "" "" "$HASH" "NemoGuardrails/$GR_NAME 未就緒（phase=${phase:-unknown}，可用副本=${avail:-0}）${msg:+：$msg}" 1
+            exit $?
+          fi
+          emit skipped "" "" "$HASH" "WARN: 未就緒（required=false → 繼續）" 0; exit 0
+        }
+
+        url_of() {  # url_of <cr-name>
+          local cr="$1" u svc port
+          u="$(oc get nemoguardrails "$cr" -n "$GR_NS" -o jsonpath='{.status.url}' 2>/dev/null || true)"
+          if [ -z "$u" ]; then
+            svc="$(oc get svc -n "$GR_NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+                    | grep -F "$cr" | head -1)"
+            if [ -n "$svc" ]; then
+              port="$(oc get svc "$svc" -n "$GR_NS" -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || true)"
+              u="http://$svc.$GR_NS.svc.cluster.local:${port:-80}"
+            fi
+          fi
+          printf '%s' "$u"
+        }
+
+        URL="$(url_of "$GR_NAME")"
+        [ -n "$URL" ] || { record failed "" "" "$HASH" "護欄就緒但找不到端點（status.url 與同名 Service 都空）"
+                           emit failed "" "" "$HASH" "護欄就緒但找不到端點" 1; exit $?; }
+
+        CANARY_URL=""
+        if [ -n "$P_CANARY_RULE" ]; then
+          if wait_ready "$CANARY_NAME"; then CANARY_URL="$(url_of "$CANARY_NAME")"
+          else echo "  WARN: 驗證策略 $CANARY_NAME 未就緒 → 只驗不誤攔" >&2; fi
+        fi
+
+        record deployed "$URL" "$CANARY_URL" "$HASH" "ok"
+        emit deployed "$URL" "$CANARY_URL" "$HASH" \
+          "OK: 護欄就緒 $URL（策略=$P_POLICY_NAME，指紋 $HASH${CANARY_URL:+, 驗證端點=$CANARY_URL}，fail_mode=closed）" 0

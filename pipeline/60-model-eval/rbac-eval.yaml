@@ -1,0 +1,37 @@
+# 評測 Task 讀取 EvalHub token 的最小權限
+#
+# 為什麼需要這支：
+#   `pipeline-runner` SA 原本只有審批用的 secrets 權限
+#   （30-phase2-approval 的 Role 用 resourceNames 限縮在 approval-api-token），
+#   所以 `oc get secret evalhub-token` 會 forbidden → Task 誤以為「Secret 不存在」。
+#   實測 2026-11-06：Secret 明明存在，Task 卻報「取不到 token」。
+#
+# 一樣用 resourceNames 限縮到單一 Secret：Pipeline 只能讀這一個，不能翻其他 Secret。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: evalhub-token-reader
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["evalhub-token"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: evalhub-token-reader
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: evalhub-token-reader
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

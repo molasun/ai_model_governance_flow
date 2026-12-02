@@ -1,0 +1,36 @@
+# Gateway 的基礎設施資源配置（istio-proxy 資源）
+# 由 Gateway 的 spec.infrastructure.parametersRef 引用，必須與 Gateway 同 namespace
+#
+# 為何需要（實測結論，不是預防性調參）：
+#   預設 1Gi 不足以載入 Kuadrant 的 wasm-shim（plugin.wasm 約 5.2 MB，V8 runtime）。
+#   wasm 外掛設定為 fail closed → 載入失敗時每個請求都回
+#     503 wasm_fail_stream（access log response_code_details）
+#   且外部 auth/限流鏈路全部失效，症狀與「後端掛掉」極像，但請求從未送到後端。
+#
+# ⚠️ 順序要求（本專案實際踩過的坑）：
+#   parametersRef 只在「Gateway 被建立／重新協調」時套用。
+#   ConfigMap 若晚於 Gateway 存在，istio-proxy 會停在預設資源 → wasm 載不起來 → 503。
+#   因此本檔獨立為 03-gateway-resources/，且 kustomization 的 resources 必須排在 03-gateway 之前；
+#   install_gateway.sh Step 5 套用本檔、Step 6 才建 Gateway，並在建立後驗證 memory 是否真的生效
+#   （未生效會自動重建 Gateway，見 ensure_gateway_proxy_memory）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: maas-gateway-options
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+data:
+  deployment: |
+    spec:
+      template:
+        spec:
+          containers:
+            - name: istio-proxy
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: "2"
+                  memory: 2Gi

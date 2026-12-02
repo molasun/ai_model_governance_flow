@@ -1,0 +1,12 @@
+# 啟用 User Workload Monitoring（叢集級監控設定）
+# MaaS 依賴 UWM 採集 token 消耗／請求數／限流指標；未啟用時 MaaS 狀態為 Degraded
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-monitoring-config
+  namespace: openshift-monitoring
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+data:
+  config.yaml: |
+    enableUserWorkload: true

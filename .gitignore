@@ -1,0 +1,25 @@
+# ── 憑證與本機環境（絕不進版控）──────────────────────────────
+# maas-key.sh --env-file 會寫入 MAAS_API_KEY
+.env.local
+.env
+.env.ext
+.venv/
+__pycache__/
+*.pyc
+
+# ── 備份與暫存 ──────────────────────────────────────────────
+*.bak
+*.tmp
+scripts/.tmp_*
+
+# ── 本機驗證資產（不進 git）────────────────────────────────
+# phase3 L1 / verify / precheck 腳本與 verify-out/ 的本地 archive
+# 用 local-validation/run-archived.sh 執行；詳見該目錄 README
+local-validation/
+**/verify-out/
+**/smoke-out/
+
+# ── 說明 ────────────────────────────────────────────────────
+# 刻意「不」忽略 secret-*.yaml.tmpl / secret-*.yaml：
+#   rhoai-maas-guide/ 與 platform-config/ 內的這些檔案只有佔位符（${VAR} / <PLACEHOLDER>），
+#   是交付物的一部分。實際憑證一律在叢集內建立或由 CLI 帶入，不落檔。

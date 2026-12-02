@@ -1,0 +1,43 @@
+# Phase 3 切片 F 所需的最小 RBAC
+#
+# 為什麼需要：`deploy-guardrails` 要
+#   ① 在護欄 namespace 建立/更新 ConfigMap（rails 配置）
+#   ② 建立/更新 NemoGuardrails CR
+# `oc apply` 會先 GET 現有物件再決定 create/patch，所以 **get / patch 也要給**，
+# 只給 create 會出現：
+#   nemoguardrails.trustyai.opendatahub.io "xxx" is forbidden: cannot get resource "nemoguardrails"
+#
+# 刻意**不給**：
+#   - delete：下架護欄應該由人明確執行（與 publish-maas 的 delete 取捨一致）
+#   - secrets：金鑰由人預先建立成 Secret，流水線不讀取（2026-11-25 實測 pipeline-runner
+#     沒有 get secrets 權限，這是對的邊界，不要為它開例外）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: modelops-guardrails-deployer
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: ["trustyai.opendatahub.io"]
+    resources: ["nemoguardrails"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: modelops-guardrails-deployer
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: modelops-guardrails-deployer
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

@@ -1,0 +1,482 @@
+# Phase 2 · Staging 切片 A（#10 deploy-staging）
+#
+# 定位：把「已批准的模型」部署到 ai-staging，並**不自動拆除**（staging 要能持續被評測/試用）。
+#
+# 為什麼沒有再放一道人工門（見 docs/design/phase2-staging.md §10.1）：
+#   Phase 1 尾端的 wait-approval 語義就是「批准推進到 staging」；staging pipeline 再設一道
+#   等於同一個決策批兩次。等真有「staging → production」的多環境晉級需求時再加門。
+#
+# 與 Phase 1 的差異（刻意保留三點）：
+#   1. 只部署，不掃描/不紅隊（GATE1/GATE2 已在 Phase 1 完成，證據在 phase1 的 run bundle）
+#   2. 不自動拆除（run-teardown 預設 false；finally 的 teardown-fallback 也會尊重它）
+#   3. 資源規格可調（replicas / cpu / memory），對應 staging 與沙箱的規格差異
+#
+# 切片 B/C/D（授權 / benchmark / registry）尚未接上，位置留在 tasks 之後：
+#   [B grant-model-access] → [C benchmark] → [D register-model]
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase2-staging
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: Phase 2 切片 A — 把已批准模型部署到 ai-staging（不自動拆除）
+  workspaces:
+    - name: artifacts
+      description: 審計包產物（emptyDir 不夠用時由 volumeClaimTemplate 提供）
+  params:
+    - name: model-name
+      type: string
+      description: 要推進到 staging 的模型名稱（Phase 1 批准的那一個）
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: simulator-model
+      type: string
+      default: facebook/opt-125m
+    - name: simulator-image
+      type: string
+      default: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+    - name: gateway-namespace
+      type: string
+      default: openshift-ingress
+    - name: create-maasmodelref
+      type: string
+      default: "false"
+      description: staging 階段先不註冊 MaaS（Phase 3 才做）；註冊需要 AuthPolicy/Subscription
+    - name: url-preference
+      type: string
+      default: bridge
+      description: >-
+        bridge = 明文橋（EvalHub 的評測同樣驗不了 service-ca 憑證）；
+        cluster = 叢集內 Service（TLS）；external = MaaS 對外。
+        staging 目前沿用 bridge，等 Phase 2 引入受信憑證後改 cluster。
+    # ── 資源規格（與沙箱的差異點）────────────────────────────────
+    - name: replicas
+      type: string
+      default: "1"
+    - name: cpu-request
+      type: string
+      default: ""
+    - name: cpu-limit
+      type: string
+      default: ""
+    - name: memory-request
+      type: string
+      default: ""
+    - name: memory-limit
+      type: string
+      default: ""
+    - name: deploy-wait-timeout
+      type: string
+      default: "300"
+    # ── 切片 B：授權 ─────────────────────────────────────────────
+    - name: access-subjects
+      type: string
+      default: ""
+      description: >-
+        逗號分隔的授權對象（`group:team-a` 表 Group，其餘為 User）。
+        空 = 不做任何授權（grants-created=0），不是「授權給所有人」。
+    - name: access-role
+      type: string
+      default: modelops-model-viewer
+      description: >-
+        授權角色。預設 modelops-model-viewer（只讀模型/Service/Pod 狀態的最小控制面角色）；
+        內建 view 會給整個命名空間的讀取面，不建議。
+    - name: access-role-kind
+      type: string
+      default: ClusterRole
+      description: roleRef 的 kind（ClusterRole / Role）
+    # ── 切片 C：基準測試（EvalHub / GuideLLM，非阻斷）─────────────
+    - name: run-benchmark
+      type: string
+      default: "true"
+      description: 是否執行切片 C；false = 跳過 benchmark 與 token 預檢
+    - name: evalhub-url
+      type: string
+      default: ""
+      description: EvalHub base URL（run-benchmark=true 時必填）
+    - name: evalhub-token-secret
+      type: string
+      default: modelops-pipelines/evalhub-token
+    - name: tenant-ns
+      type: string
+      default: evalhub
+    - name: bench-provider-id
+      type: string
+      default: guidellm
+    - name: bench-benchmark-id
+      type: string
+      default: auto
+      description: auto = 向 EvalHub 查可用 benchmark 並自動挑選
+    - name: bench-profile
+      type: string
+      default: constant
+    - name: bench-rate
+      type: string
+      default: "1"
+    - name: bench-max-seconds
+      type: string
+      default: "30"
+    - name: bench-max-requests
+      type: string
+      default: "10"
+    - name: bench-timeout-minutes
+      type: string
+      default: "20"
+      description: >-
+        輪詢上限（分鐘）。首次跑要含 adapter 鏡像冷拉（community-guidellm 約 7.4 GB，
+        2026-11-19 實測 3m59s）；設 10 分鐘會在拉完前就 timeout。
+    - name: benchmark-required
+      type: string
+      default: "false"
+      description: >-
+        false = 數字照記、不阻斷（模擬器數字無參考價值，先當鏈路冒煙）。
+        真模型上線後改 true 才能當門檻。
+    # ── 切片 D：註冊回 Model Registry ────────────────────────────
+    - name: registry-url
+      type: string
+      default: https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io
+      description: >-
+        必須走 Route：Registry 所在命名空間的 NetworkPolicy 只放行 router，
+        直連 Service ClusterIP 會 timeout（2026-11-19 實測）
+    - name: registry-token-secret
+      type: string
+      default: modelops-pipelines/evalhub-token
+      description: 空 = 匿名（多數 PoC 允許）；正式環境帶 token
+    - name: registry-required
+      type: string
+      default: "false"
+      description: >-
+        false = Registry 不可用時降級為 shadow 記錄（寫進本 run 的審計包）。
+        true = 寫不進去就讓 run 失敗（正式環境用）。
+    - name: phase1-run-id
+      type: string
+      default: ""
+      description: 對應的 Phase 1 run（批准那次）；有值時 Registry 條目可一路追回掃描/紅隊/審批
+    - name: model-version
+      type: string
+      default: ""
+      description: >-
+        Registry 的 version 名稱。空 = 用 PipelineRun 名（每條 run 一筆，可追溯）。
+        想用語意化版本（v1 / 2026.11-rc1）就在 PipelineRun 填這裡——
+        重複填同一個值會「更新」那一筆，不會產生第二個 version。
+    # ── 從 Phase 1 帶過來的判定 ─────────────────────────────────
+    # 現在由 verify-handoff 從 Phase 1 的 handoff.json「讀取並校驗」，不再靠人抄。
+    # 這兩個參數只在「沒有交接檔」時當 fallback（示範/離線環境）。
+    - name: gate-result
+      type: string
+      default: ""
+      description: fallback；正常情況由 verify-handoff 從 handoff.json 取得
+    - name: approval-decision
+      type: string
+      default: ""
+      description: fallback；正常情況由 verify-handoff 從 handoff.json 取得
+    - name: handoff-required
+      type: string
+      default: "false"
+      description: >-
+        true = 沒有 Phase 1 交接檔（或校驗不通過）就不准進 staging（正式環境用）；
+        false = 記 verified=false 並繼續（示範/離線環境）
+    - name: require-human-approver
+      type: string
+      default: "false"
+      description: >-
+        true = 審批人不能是 `auto-approve` 才准進 staging。
+        測試捷徑的 decision 也是 approved，不區分就等於「自動批准偽裝成人批准」。
+    # 註：MaaS 發佈**不在本 pipeline**。它是獨立的 `pipeline/80-phase3-maas/phase3-maas-pipeline.yaml`，
+    #     因為「對外發佈」與「部署＋登記」是兩個決策（對象、審批、頻率都不同）。
+    #     本 pipeline 的產出（ai-staging 的實例 + Registry 條目）就是 Phase 3 的輸入。
+    # ── 審計包 ───────────────────────────────────────────────────
+    - name: bundle-bucket
+      type: string
+      default: modelops-artifacts
+    - name: bundle-prefix
+      type: string
+      default: runs
+    - name: bundle-required
+      type: string
+      default: "true"
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+    # ── 保留策略 ────────────────────────────────────────────────
+    - name: run-teardown
+      type: string
+      default: "false"
+      description: staging 預設不拆；true 時 tasks 與 finally 都會拆
+    - name: cleanup-required
+      type: string
+      default: "false"
+  results:
+    - name: model-url
+      value: $(tasks.deploy-staging.results.model-url)
+    - name: model-url-cluster
+      value: $(tasks.deploy-staging.results.model-url-cluster)
+    - name: handoff-verified
+      value: $(tasks.verify-handoff.results.verified)
+    - name: access-grants
+      value: $(tasks.grant-access.results.grants-created)
+    - name: access-binding
+      value: $(tasks.grant-access.results.binding-name)
+    - name: cleanup-status
+      value: $(finally.teardown-fallback.results.cleanup-status)
+    - name: bundle-uri
+      value: $(finally.upload-run-bundle.results.bundle-uri)
+  tasks:
+    # ⓪ token 預檢（與 phase1-full / model-eval 共用同一個 Task）：
+    #    benchmark 要用 EvalHub，token 失效就 5 秒失敗，不要等部署完才撞 401
+    - name: check-evalhub
+      when:
+        - input: $(params.run-benchmark)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: check-evalhub-token
+      params:
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: tenant-ns
+          value: $(params.tenant-ns)
+
+    # ① 交接校驗：確認「這次晉級有據」
+    #    Phase 1 尾端會產出 handoff.json（gate/security/approval/bundle_uri）；
+    #    這裡取回並逐項比對，通過才把 gate/approval 交給 register。失敗即擋在部署前。
+    - name: verify-handoff
+      runAfter:
+        - check-evalhub
+      taskRef:
+        name: verify-handoff
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: phase1-run-id
+          value: $(params.phase1-run-id)
+        - name: model-name
+          value: $(params.model-name)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        - name: required
+          value: $(params.handoff-required)
+        - name: require-human-approver
+          value: $(params.require-human-approver)
+
+    # ② 部署到 staging
+    - name: deploy-staging
+      runAfter:
+        - verify-handoff
+      taskRef:
+        name: deploy-model
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: simulator-model
+          value: $(params.simulator-model)
+        - name: simulator-image
+          value: $(params.simulator-image)
+        - name: gateway-name
+          value: $(params.gateway-name)
+        - name: gateway-namespace
+          value: $(params.gateway-namespace)
+        - name: create-maasmodelref
+          value: $(params.create-maasmodelref)
+        - name: url-preference
+          value: $(params.url-preference)
+        - name: replicas
+          value: $(params.replicas)
+        - name: cpu-request
+          value: $(params.cpu-request)
+        - name: cpu-limit
+          value: $(params.cpu-limit)
+        - name: memory-request
+          value: $(params.memory-request)
+        - name: memory-limit
+          value: $(params.memory-limit)
+        - name: wait-timeout
+          value: $(params.deploy-wait-timeout)
+    # ② 切片 B：授權（subjects 為空時 Task 自己記 skipped，不用 when 分支）
+    - name: grant-access
+      runAfter:
+        - deploy-staging
+      taskRef:
+        name: grant-model-access
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: subjects
+          value: $(params.access-subjects)
+        - name: role
+          value: $(params.access-role)
+        - name: role-kind
+          value: $(params.access-role-kind)
+    # ③ 切片 C：基準測試（GuideLLM，經 EvalHub）
+    #    端點由 deploy-staging 的 model-url 帶入（endpoint-source=pipeline），
+    #    不再讓 benchmark 自己挑 Service —— 那會挑到 TLS Service 並重演 GATE2 的憑證問題。
+    - name: benchmark
+      when:
+        - input: $(params.run-benchmark)
+          operator: in
+          values: ["true"]
+      runAfter:
+        - grant-access
+        - check-evalhub
+      taskRef:
+        name: benchmark-guidellm
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-id
+          value: auto
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: target-url
+          value: $(tasks.deploy-staging.results.model-url)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: tenant-ns
+          value: $(params.tenant-ns)
+        - name: provider-id
+          value: $(params.bench-provider-id)
+        - name: benchmark-id
+          value: $(params.bench-benchmark-id)
+        - name: profile
+          value: $(params.bench-profile)
+        - name: rate
+          value: $(params.bench-rate)
+        - name: max-seconds
+          value: $(params.bench-max-seconds)
+        - name: max-requests
+          value: $(params.bench-max-requests)
+        - name: timeout-minutes
+          value: $(params.bench-timeout-minutes)
+        - name: benchmark-required
+          value: $(params.benchmark-required)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+    # ④ 切片 D：寫回 Model Registry
+    #    數字從 workspace 的 benchmark.json 讀（不引用 tasks.benchmark.results，
+    #    因為 benchmark 帶 when，被跳過時 result 不存在會讓本 Task 一起被跳過）
+    - name: register-model
+      runAfter:
+        - benchmark
+      taskRef:
+        name: register-model
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: registry-url
+          value: $(params.registry-url)
+        - name: registry-token-secret
+          value: $(params.registry-token-secret)
+        - name: phase1-run-id
+          value: $(params.phase1-run-id)
+        - name: model-version
+          value: $(params.model-version)
+        # 由 verify-handoff 校驗後帶入（取不到時 register 會退用 fallback 參數）
+        - name: gate-result
+          value: $(tasks.verify-handoff.results.gate-result)
+        - name: approval-decision
+          value: $(tasks.verify-handoff.results.approval-decision)
+        - name: gate-result-fallback
+          value: $(params.gate-result)
+        - name: approval-decision-fallback
+          value: $(params.approval-decision)
+        - name: phase1-verified
+          value: $(tasks.verify-handoff.results.verified)
+        - name: approval-approver
+          value: $(tasks.verify-handoff.results.approval-approver)
+        - name: required
+          value: $(params.registry-required)
+
+  finally:
+    # ② 兜底拆除：staging 預設不拆 —— 這裡的重點是「尊重 run-teardown=false」，
+    #    而不是清理（拆不拆由人決定；短路路徑若真有殘留，run-teardown=true 時才動手）
+    - name: teardown-fallback
+      taskRef:
+        name: teardown
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: required
+          value: $(params.cleanup-required)
+        - name: respect-run-teardown
+          value: $(params.run-teardown)
+        - name: write-cleanup-status
+          value: "true"
+    # ③ 審計包（stage=staging）
+    - name: upload-run-bundle
+      taskRef:
+        name: upload-run-bundle
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        # ⚠️ 必須傳：bundle 會先從 gate-context.txt / approval-record.txt 推導模型名，
+        #    staging 兩者都沒有 → 退成 "unknown"，審計包會落在 runs/unknown/<run>/（2026-11-18 實測）。
+        - name: model-name
+          value: $(params.model-name)
+        - name: stage
+          value: staging
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: required
+          value: $(params.bundle-required)
+        # ⚠️ 刻意**不**在這裡引用 $(tasks.benchmark.results.*)：
+        #    benchmark 帶 `when`，被跳過時結果不存在，finally 的 Task 會跟著被 Tekton 跳過
+        #    （README 已知坑 #4 的變形）。數字改由 workspace 的 benchmark.json 取得，
+        #    bundle 本來就優先讀檔案（BENCH_SRC=workspace）。

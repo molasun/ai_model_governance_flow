@@ -1,0 +1,29 @@
+# 【參考用，不要 apply】由 maas-controller（RHOAI）自動建立
+#
+# 觸發條件：MaasTenantConfig（3.5）或 Tenant（3.4）的 spec.telemetry.enabled=true
+# 作用：把 x-maas-subscription 標頭的值 UPSERT 成 Istio REQUEST_DURATION 指標的 `subscription` tag，
+#       讓延遲可以依訂閱切分（latency per subscription）。
+#
+# 手動 apply 會與 operator reconcile 互搶 → 只作為「operator 建了什麼」的對照。
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: latency-per-subscription
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/part-of: maas-observability
+spec:
+  selector:
+    matchLabels:
+      gateway.networking.k8s.io/gateway-name: maas-default-gateway
+  metrics:
+    - providers:
+        - name: prometheus
+      overrides:
+        - match:
+            metric: REQUEST_DURATION
+            mode: CLIENT_AND_SERVER
+          tagOverrides:
+            subscription:
+              operation: UPSERT
+              value: request.headers["x-maas-subscription"]

@@ -1,0 +1,441 @@
+# publish-maas —— Phase 3：把「已登記」的模型放上 MaaS 治理面
+#
+# 與 install_model.sh 的差別：
+#   install_model.sh 從「只有 models/*.yaml」開始，一次建 LLMInferenceService + MaaSModelRef + 治理；
+#   本 Task 的起點是 Phase 2 已建好、Ready=True 的 LLMInferenceService（ai-staging），
+#   所以只做「後三件」：MaaSSubscription、MaaSAuthPolicy、MaaSModelRef。**不碰部署**。
+#
+# 兩個刻意的設計：
+#   1. **先裝門、再開入口**：先 apply Subscription/AuthPolicy，最後才 apply MaaSModelRef。
+#      反過來會有一段「可呼叫但無鑑權」的窗口。
+#   2. **MaaSModelRef 指向 LLMInferenceService，不是明文橋**：
+#      橋（`*-http-bridge:8080`）只是 GATE2/benchmark 的沙箱跳板；對外必須走 KServe 的 TLS 後端，
+#      否則等於把「跳過憑證校驗」暴露給外部流量。
+#
+# 驗證的重點不是「能呼叫就好」，而是「**不帶 key 呼叫必須被拒**」。
+# 一個能被匿名呼叫的對外模型，比不能呼叫更糟。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: publish-maas
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 把已部署的模型掛進 MaaS（Subscription → AuthPolicy → ModelRef），並斷言匿名呼叫被拒
+  workspaces:
+    - name: artifacts
+      description: 寫 maas.json（由 upload-run-bundle 收進審計包）
+  params:
+    - name: model-name
+      type: string
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: maas-namespace
+      type: string
+      default: models-as-a-service
+      description: MaaSAuthPolicy / MaaSSubscription 所在的平台命名空間
+    - name: tier
+      type: string
+      default: basic
+    - name: rate-limit
+      type: string
+      default: "100"
+      description: tokenRateLimits.limit（每個 window 允許的 token 數）
+    - name: rate-window
+      type: string
+      default: 1m
+    - name: priority
+      type: string
+      default: "10"
+    - name: subjects
+      type: string
+      default: "group:modelops-consumers"
+      description: >-
+        逗號分隔，`group:名稱` 或 `user:名稱`。用 group 而非 user：日後加人只改群組成員。
+        留空 = 建立一個「誰都不能用」的 policy（fail-closed，適合先上線再開放）。
+    - name: gateway-url
+      type: string
+      default: ""
+      description: >-
+        選填，覆寫對外基底 URL（含模型路徑，不含 /v1）。
+        留空 = 讀 LLMInferenceService.status.url（**推薦**：路徑由平台決定，
+        硬編碼 /llm/<model> 在部分部署上是錯的，會拿到 503）。
+    - name: maas-domain
+      type: string
+      default: ""
+      description: >-
+        對外網域（如 maas.apps.cluster-xxx）。只在讀不到 status.url 時當 fallback，
+        此時路徑用 /llm/<model>。空且無 status.url = 跳過匿名斷言並記 WARN。
+    - name: verify-unauth
+      type: string
+      default: "true"
+    - name: unauth-retries
+      type: string
+      default: "5"
+      description: >-
+        匿名呼叫的重試次數。剛建好 ModelRef 時網關常見 503（路由尚未收斂），
+        重試能把「還在收斂」與「真的沒保護」分開。
+    - name: unauth-retry-seconds
+      type: string
+      default: "6"
+    - name: require-unauth-verified
+      type: string
+      default: "false"
+      description: >-
+        true = 匿名呼叫必須得到 401/403 才算成功；若只拿到 5xx/000（無法證明受保護）就失敗。
+        false = 記 published-unverified 並繼續（示範環境）。**正式環境請設 true**。
+    - name: wait-seconds
+      type: string
+      default: "180"
+    - name: required
+      type: string
+      default: "true"
+      description: true = 發佈失敗就讓 run 失敗；false = 記 skipped 並繼續（平台未就緒時）
+  results:
+    - name: publish-status
+      description: published / skipped / failed
+    - name: gateway-url
+      description: 對外呼叫路徑（maas-domain 有值才有）
+    - name: modelref-ready
+      description: MaaSModelRef 的 Ready 狀態（true / false / unknown）
+    - name: unauth-code
+      description: 匿名呼叫的 HTTP 碼（應為 401/403；驗不了為 n/a）
+  steps:
+    - name: publish
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL
+          value: $(params.model-name)
+        - name: P_NS
+          value: $(params.model-namespace)
+        - name: P_MAAS_NS
+          value: $(params.maas-namespace)
+        - name: P_TIER
+          value: $(params.tier)
+        - name: P_LIMIT
+          value: $(params.rate-limit)
+        - name: P_WINDOW
+          value: $(params.rate-window)
+        - name: P_PRIORITY
+          value: $(params.priority)
+        - name: P_SUBJECTS
+          value: $(params.subjects)
+        - name: P_DOMAIN
+          value: $(params.maas-domain)
+        - name: P_GW_URL
+          value: $(params.gateway-url)
+        - name: P_VERIFY_UNAUTH
+          value: $(params.verify-unauth)
+        - name: P_WAIT
+          value: $(params.wait-seconds)
+        - name: P_REQUIRED
+          value: $(params.required)
+        - name: P_RETRIES
+          value: $(params.unauth-retries)
+        - name: P_RETRY_S
+          value: $(params.unauth-retry-seconds)
+        - name: P_REQ_VERIFIED
+          value: $(params.require-unauth-verified)
+      script: |
+        #!/bin/bash
+        # 不用 set -e：每個失敗點都要先寫 maas.json（審計包要看得到「為什麼沒發佈」）
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        mkdir -p "$ART"
+        MODEL="$P_MODEL"; NS="$P_NS"; MAAS_NS="$P_MAAS_NS"
+        TIER="$P_TIER"; LIMIT="$P_LIMIT"; WINDOW="$P_WINDOW"; PRIO="$P_PRIORITY"
+        DOMAIN="${P_DOMAIN%/}"; WAIT="$P_WAIT"; REQUIRED="$P_REQUIRED"
+        # 對外基底 URL：優先讀平台宣告的 status.url（路徑由平台決定），其次才用 domain 拼
+        # ⚠️ 硬編碼 `/llm/<model>` 在部分部署上是錯的（2026-11-23 實測：實際是 /ai-staging/<model>，
+        #    打 /llm/... 會拿到 503 —— 被 model-routing 規則接走但沒有後端）。
+        GW_BASE=""
+        if [ -n "${P_GW_URL:-}" ]; then
+          GW_BASE="${P_GW_URL%/}"
+        else
+          _surl="$(oc get llminferenceservice "$MODEL" -n "$NS" -o jsonpath='{.status.url}' 2>/dev/null || true)"
+          if [ -n "$_surl" ]; then
+            GW_BASE="${_surl/http:/https:}"; GW_BASE="${GW_BASE%/}"
+          elif [ -n "$DOMAIN" ]; then
+            GW_BASE="https://$DOMAIN/llm/$MODEL"
+          fi
+        fi
+        GW_API=""; [ -n "$GW_BASE" ] && GW_API="$GW_BASE/v1"
+        # 先給預設值：write_record 在前置檢查階段就會被呼叫（set -u 下未定義會直接炸）
+        UNAUTH_VERIFIED="unknown"
+
+        # 用逗號分隔字串（而不是陣列）表示主體：空陣列在 bash 展開時會變成「一個空元素」，
+        # 很容易渲染出 `- name: ` 這種壞掉的 YAML
+        GROUPS_CSV=""; USERS_CSV=""; G_N=0; U_N=0
+        IFS=',' read -ra _subs <<< "$P_SUBJECTS"
+        for s in "${_subs[@]}"; do
+          s="$(printf '%s' "$s" | tr -d '[:space:]')"
+          case "$s" in
+            group:*) GROUPS_CSV="${GROUPS_CSV:+$GROUPS_CSV,}${s#group:}"; G_N=$((G_N + 1)) ;;
+            user:*)  USERS_CSV="${USERS_CSV:+$USERS_CSV,}${s#user:}";   U_N=$((U_N + 1)) ;;
+            "")      : ;;
+            *)       USERS_CSV="${USERS_CSV:+$USERS_CSV,}$s";           U_N=$((U_N + 1)) ;;
+          esac
+        done
+
+        emit() {  # emit <status> <modelref-ready> <unauth-code> <exit> <msg...>
+          local st="$1" mr="$2" uc="$3" rc="$4"; shift 4
+          printf '%s' "$st" > "$(results.publish-status.path)"
+          printf '%s' "$GW_API" > "$(results.gateway-url.path)"
+          printf '%s' "$mr" > "$(results.modelref-ready.path)"
+          printf '%s' "$uc" > "$(results.unauth-code.path)"
+          if [ "$rc" -eq 0 ]; then echo "$*"; else echo "ERROR: $*" >&2; fi
+          return "$rc"
+        }
+
+        write_record() {  # write_record <status> <modelref-ready> <unauth-code> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.maas/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"namespace\": \"$NS\","
+            echo "  \"tier\": \"$TIER\","
+            echo "  \"rate_limit\": {\"limit\": $LIMIT, \"window\": \"$WINDOW\"},"
+            echo "  \"subjects\": {\"groups\": $G_N, \"users\": $U_N},"
+            echo "  \"modelref_kind\": \"LLMInferenceService\","
+            echo "  \"gateway_url\": \"$GW_API\","
+            echo "  \"modelref_ready\": \"$2\","
+            echo "  \"unauth_code\": \"$3\","
+            echo "  \"unauth_verified\": \"$UNAUTH_VERIFIED\","
+            echo "  \"status\": \"$1\","
+            echo "  \"reason\": \"$4\","
+            echo "  \"generated_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/maas.json"
+        }
+
+        # skip_or_fail：required=true 失敗、false 記 skipped
+        skip_or_fail() {
+          local why="$1"
+          write_record skipped unknown n/a "$why"
+          if [ "$REQUIRED" = "true" ]; then
+            emit failed unknown n/a 1 "$why"
+            return $?
+          fi
+          emit skipped unknown n/a 0 "WARN: $why（required=false → 記 skipped）"
+          return 0
+        }
+
+        echo "== 發佈到 MaaS =="
+        echo "  模型     : $NS/$MODEL（MaaSModelRef → LLMInferenceService）"
+        echo "  治理     : $MAAS_NS（tier=$TIER, limit=$LIMIT/$WINDOW, priority=$PRIO）"
+        echo "  主體     : ${GROUPS_CSV:-（無群組）} / ${USERS_CSV:-（無使用者）}"
+
+        # ── 1. 前置：MaaS API、模型就緒、命名空間參與 MaaS ────────────────
+        # ⚠️ 不用 `oc get crd`：CRD 是 cluster-scoped，pipeline 的 SA 通常沒有
+        #    apiextensions 權限 → 回 Forbidden，會被誤判成「平台未就緒」。
+        #    （2026-11-23 實測：CRD 明明存在，Task 卻報「缺少 CRD」）
+        #    discovery（api-resources）不受 RBAC 限制，能誠實回答「這個 API 群組有哪些資源」。
+        if ! API_LIST="$(oc api-resources --api-group=maas.opendatahub.io -o name 2>"$ART/api-res.err")"; then
+          skip_or_fail "查不到 MaaS API 群組（$(head -c 160 "$ART/api-res.err" 2>/dev/null | tr '\n' ' ')）→ 平台未就緒"
+          exit $?
+        fi
+        for kind in maasmodelrefs maasauthpolicies maassubscriptions; do
+          if ! printf '%s' "$API_LIST" | grep -qx "$kind.maas.opendatahub.io"; then
+            skip_or_fail "MaaS API 群組缺少 $kind → 平台未就緒（先跑 install_maas.sh）"; exit $?
+          fi
+        done
+
+        # 存在性檢查要區分「Forbidden」與「NotFound」：兩者都讓輸出為空，但原因完全不同
+        if ! oc get llminferenceservice "$MODEL" -n "$NS" >/dev/null 2>"$ART/llis.err"; then
+          if grep -qi 'forbidden' "$ART/llis.err" 2>/dev/null; then
+            skip_or_fail "RBAC 不足：讀不到 llminferenceservice（$(head -c 160 "$ART/llis.err" | tr '\n' ' ')）"; exit $?
+          fi
+          skip_or_fail "找不到 LLMInferenceService $NS/$MODEL → 先完成 Phase 2 部署"; exit $?
+        fi
+        ready="$(oc get llminferenceservice "$MODEL" -n "$NS" \
+                  -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+        if [ "$ready" != "True" ]; then
+          skip_or_fail "LLMInferenceService $NS/$MODEL 尚未 Ready（Ready=${ready:-unknown}）→ 不對外發佈未就緒的模型"; exit $?
+        fi
+
+        gw_label=""
+        if ! gw_label="$(oc get ns "$NS" -o jsonpath='{.metadata.labels.maas\.opendatahub\.io/gateway-access}' 2>"$ART/ns.err")"; then
+          skip_or_fail "讀不到 namespace $NS（$(head -c 160 "$ART/ns.err" 2>/dev/null | tr '\n' ' ')）→ RBAC 不足或名稱錯誤"; exit $?
+        fi
+        if [ "$gw_label" != "true" ]; then
+          # 少了這個 label，ModelRef 會 Ready 但呼叫 404 —— 最難查的一種
+          skip_or_fail "命名空間 $NS 缺少 label maas.opendatahub.io/gateway-access=true → 網關不會接納該路由"; exit $?
+        fi
+        echo "  前置檢查 : CRD ok、模型 Ready、ns 已參與網關"
+
+        # ── 2. 先裝門：Subscription + AuthPolicy ────────────────────────
+        # ⚠️ 這兩個欄位的型別不對稱（`oc explain` 實測，2026-11-23）：
+        #     groups  <[]Object>  → - name: modelops-consumers
+        #     users   <[]string>  → - admin          （不是物件！）
+        #   之前 users 一直是空陣列，所以沒暴露；一加 user 就報
+        #   `spec.owner.users[0] in body must be of type string: "object"`。
+        subj_block() {  # subj_block <key> <comma-separated>
+          local key="$1" list="$2" v oldifs
+          if [ -z "$list" ]; then echo "    $key: []"; return; fi
+          echo "    $key:"
+          oldifs="$IFS"; IFS=','
+          if [ "$key" = "groups" ]; then
+            for v in $list; do echo "      - name: $v"; done
+          else
+            for v in $list; do echo "      - $v"; done
+          fi
+          IFS="$oldifs"
+        }
+
+        render_gov() {
+          echo "apiVersion: maas.opendatahub.io/v1alpha1"
+          echo "kind: MaaSSubscription"
+          echo "metadata:"
+          echo "  name: ${MODEL}-${TIER}"
+          echo "  namespace: ${MAAS_NS}"
+          echo "  labels:"
+          echo "    app.kubernetes.io/managed-by: ai-model-governance-flow"
+          echo "    governance.modelops/model: ${MODEL}"
+          echo "spec:"
+          echo "  owner:"
+          subj_block groups "$GROUPS_CSV"
+          subj_block users "$USERS_CSV"
+          echo "  modelRefs:"
+          echo "    - name: ${MODEL}"
+          echo "      namespace: ${NS}"
+          echo "      tokenRateLimits:"
+          echo "        - limit: ${LIMIT}"
+          echo "          window: ${WINDOW}"
+          echo "  priority: ${PRIO}"
+          echo "---"
+          echo "apiVersion: maas.opendatahub.io/v1alpha1"
+          echo "kind: MaaSAuthPolicy"
+          echo "metadata:"
+          echo "  name: ${MODEL}-access"
+          echo "  namespace: ${MAAS_NS}"
+          echo "  labels:"
+          echo "    app.kubernetes.io/managed-by: ai-model-governance-flow"
+          echo "    governance.modelops/model: ${MODEL}"
+          echo "spec:"
+          echo "  modelRefs:"
+          echo "    - name: ${MODEL}"
+          echo "      namespace: ${NS}"
+          echo "  subjects:"
+          subj_block groups "$GROUPS_CSV"
+          subj_block users "$USERS_CSV"
+        }
+
+        render_gov > "$ART/maas-governance.yaml"
+        if ! oc apply -f "$ART/maas-governance.yaml" >/dev/null; then
+          skip_or_fail "套用 MaaSSubscription/MaaSAuthPolicy 失敗（詳見 $ART/maas-governance.yaml）"; exit $?
+        fi
+        echo "  治理     : Subscription/${MODEL}-${TIER} + AuthPolicy/${MODEL}-access 已套用"
+
+        # ── 3. 再開入口：MaaSModelRef ──────────────────────────────────
+        # ⚠️ kind 固定 LLMInferenceService：對外走 KServe TLS 後端，不是沙箱明文橋
+        cat > "$ART/maas-modelref.yaml" <<EOF
+        apiVersion: maas.opendatahub.io/v1alpha1
+        kind: MaaSModelRef
+        metadata:
+          name: ${MODEL}
+          namespace: ${NS}
+          labels:
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+            governance.modelops/model: ${MODEL}
+        spec:
+          modelRef:
+            kind: LLMInferenceService
+            name: ${MODEL}
+        EOF
+        if ! oc apply -f "$ART/maas-modelref.yaml" >/dev/null; then
+          write_record failed unknown n/a "套用 MaaSModelRef 失敗"
+          emit failed unknown n/a 1 "套用 MaaSModelRef 失敗（詳見 $ART/maas-modelref.yaml）"
+          exit $?
+        fi
+        echo "  入口     : MaaSModelRef/${MODEL} 已套用（指向 LLMInferenceService，非明文橋）"
+
+        # ── 4. 等 ModelRef Ready ──────────────────────────────────────
+        waited=0; mr_state="unknown"
+        while [ "$waited" -lt "$WAIT" ]; do
+          mr_state="$(oc get maasmodelref "$MODEL" -n "$NS" \
+                       -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+          [ "$mr_state" = "True" ] && break
+          sleep 10; waited=$((waited + 10))
+        done
+        case "$mr_state" in
+          True) : ;;
+          *)    echo "WARN: MaaSModelRef 未在 ${WAIT}s 內 Ready（state=${mr_state:-unknown}）" >&2
+                oc get maasmodelref "$MODEL" -n "$NS" -o yaml 2>/dev/null | tail -20 >&2 || true ;;
+        esac
+
+        # ── 5. 斷言：匿名呼叫必須被拒 ──────────────────────────────────
+        # ⚠️ 5xx/000 不能證明「受保護」——剛建好 ModelRef 時網關常回 503（路由未收斂）。
+        #    2026-11-23 實測：拿到 503 卻記成 published/reason=ok，等於用不確定的證據下確定結論。
+        ucode="n/a"; UNAUTH_VERIFIED="unknown"; tries="${P_RETRIES:-5}"; rs="${P_RETRY_S:-6}"
+        if [ "$P_VERIFY_UNAUTH" = "true" ] && [ -n "$GW_BASE" ]; then
+          i=0
+          while [ "$i" -lt "$tries" ]; do
+            i=$((i + 1))
+            ucode="$(curl -sk -m 20 -o "$ART/maas-unauth.json" -w '%{http_code}' \
+                       -X POST "$GW_API/chat/completions" \
+                       -H 'Content-Type: application/json' \
+                       -d '{"model":"x","messages":[{"role":"user","content":"ping"}],"max_tokens":1}' \
+                       2>"$ART/maas-unauth.err")" || ucode="000"
+            case "$ucode" in
+              200|401|403) break ;;
+            esac
+            if [ "$i" -lt "$tries" ]; then
+              echo "  匿名呼叫第 $i 次回 HTTP $ucode（可能還在收斂）→ ${rs}s 後重試"
+              sleep "$rs"
+            fi
+          done
+          case "$ucode" in
+            401|403) UNAUTH_VERIFIED="true"
+                     echo "  匿名呼叫 : HTTP $ucode（正確：入口受保護）" ;;
+            200)     UNAUTH_VERIFIED="false"
+                     write_record failed "$mr_state" "200" "匿名呼叫回 200 → 入口未受保護（policy 未生效？）"
+                     emit failed "$mr_state" "200" 1 \
+                       "匿名呼叫回 200，應為 401/403 → 拒絕發佈（對外無鑑權比不能呼叫更糟）"
+                     exit $? ;;
+            *)       UNAUTH_VERIFIED="false"
+                     echo "WARN: 匿名呼叫回 HTTP $ucode（重試 ${tries} 次）→ **無法證明**入口受保護" >&2
+                     head -c 200 "$ART/maas-unauth.json" 2>/dev/null >&2 || true ;;
+          esac
+        elif [ "$P_VERIFY_UNAUTH" = "true" ]; then
+          echo "WARN: 取不到對外位址（status.url 與 maas-domain 都空）→ 跳過匿名呼叫斷言（無法證明入口受保護）" >&2
+        fi
+
+        # ── 6. 收尾 ───────────────────────────────────────────────────
+        # 「未驗證」有兩種來源，都要當成沒驗過：
+        #   false   = 呼叫了但回 5xx/000（重試後仍不確定）
+        #   unknown = 根本沒呼叫（取不到對外位址）
+        # ⚠️ 舊寫法只擋 false，於是「取不到位址」會直接記 published —— 嚴格模式被繞過
+        #    （2026-11-23 自查發現）。
+        if [ "$mr_state" = "True" ]; then
+          if [ "$P_VERIFY_UNAUTH" = "true" ] && [ "$UNAUTH_VERIFIED" != "true" ] \
+             && [ "${P_REQ_VERIFIED:-false}" = "true" ]; then
+            _why="匿名呼叫回 $ucode（重試 ${tries} 次）→ 未能證明入口受保護"
+            [ "$UNAUTH_VERIFIED" = "unknown" ] && _why="取不到對外位址（status.url 與 maas-domain 都空）→ 無法斷言入口受保護"
+            write_record published-unverified "$mr_state" "$ucode" "$_why（require-unauth-verified=true）"
+            emit failed "$mr_state" "$ucode" 1 "$_why → 拒絕（require-unauth-verified=true）"
+            exit $?
+          fi
+          if [ "$P_VERIFY_UNAUTH" = "true" ] && [ "$UNAUTH_VERIFIED" != "true" ]; then
+            if [ "$UNAUTH_VERIFIED" = "unknown" ]; then
+              write_record published-unverified "$mr_state" "$ucode" \
+                "取不到對外位址（status.url 與 maas-domain 都空）→ 未能證明入口受保護；請用 maas-key.sh test-unauth 手動複核"
+              emit published-unverified "$mr_state" "$ucode" 0 \
+                "OK（未驗證）: 已發佈 $NS/$MODEL → （未取得對外位址）（tier=$TIER）"
+            else
+              write_record published-unverified "$mr_state" "$ucode" \
+                "匿名呼叫回 $ucode（重試 ${tries} 次）→ 未能證明入口受保護；請稍後用 maas-key.sh test-unauth 複核"
+              emit published-unverified "$mr_state" "$ucode" 0 \
+                "OK（未驗證）: 已發佈 $NS/$MODEL → ${GW_API:-（未取得對外位址）}（tier=$TIER, 匿名=$ucode 未能證明受保護）"
+            fi
+          else
+            # 這裡含「明確關掉斷言（verify-unauth=false）」的情況：那是使用者的選擇，記 published
+            write_record published "$mr_state" "$ucode" "ok"
+            emit published "$mr_state" "$ucode" 0 \
+              "OK: 已發佈 $NS/$MODEL → ${GW_API:-（未取得對外位址）}（tier=$TIER, 匿名=$ucode）"
+          fi
+        else
+          write_record failed "$mr_state" "$ucode" "MaaSModelRef 未 Ready"
+          emit failed "$mr_state" "$ucode" 1 "MaaSModelRef 未在 ${WAIT}s 內 Ready（state=${mr_state:-unknown}）"
+        fi

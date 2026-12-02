@@ -1,0 +1,268 @@
+# teardown —— 拆除沙箱部署；**唯一**的删除實作（正常路徑與 finally 兜底共用）
+#
+# 為什麼只有一個 Task（2026-11-17 收斂）：
+#   原本有兩份刪除邏輯（tasks 裡的 teardown、finally 裡的 cleanup-sandbox）。
+#   加「明文橋」時要改兩處，這種重複遲早會漏一邊 —— 而漏的那邊只會在失敗路徑暴露，
+#   最難發現。現在兩個位置都呼叫本 Task，差別只由參數決定：
+#     tasks 路徑    ：model-name/namespace 由 resolve-model 的 results 帶入、required=true
+#     finally 路徑  ：不傳 results（finally 引用未執行的 Task 會被跳過），
+#                     由 model.yaml 自行推導、required=false、respect-run-teardown 透傳
+#
+# 兩種 status 的讀法（會寫進 bundle.json 的 cleanup 欄位）：
+#   torn-down     → 這次真的刪了東西
+#   nothing-to-do → 本來就沒有殘留（正常路徑由 tasks 的 teardown 先清掉了）
+#   skipped       → respect-run-teardown=false（刻意保留模型）
+#   failed/unknown→ 刪不掉或解析不到目標，需人工確認
+#
+# 刪除順序（與安裝相反，不可顛倒）：
+#   1 明文橋（先斷入口，避免它繼續往即將消失的上游轉發）
+#   2 MaaSModelRef（治理入口，先移除避免指向不存在的模型）
+#   3 LLMInferenceService（模型本體；其 Deployment/Pod 由 KServe operator 回收）
+#
+# 刻意保留：沙箱命名空間（ai-sandbox 可能還有其他模型；刪 ns 要明確指定 delete-namespace）。
+# 刻意等 finalizer：KServe 的 LLMInferenceService 有 finalizer，若直接結束 Task，
+#   後續階段會看到「還在 Terminating」的殘影。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: teardown
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 拆除沙箱模型（明文橋 → MaaSModelRef → LLMInferenceService），tasks 與 finally 共用
+  # ⚠️ 兩個 workspace 都是 optional：M1/M2/M3 的 pipeline 呼叫 teardown 時
+  #    只傳 model-name/namespace（有 results 可用），不必也無法綁這兩個 workspace。
+  #    有綁就從 model.yaml 推導、並寫 cleanup-status.txt；沒綁就只做 param 指定的刪除。
+  workspaces:
+    - name: model-src
+      optional: true
+      description: 模型定義（model-name/namespace 未傳時，從這裡推導）
+    - name: artifacts
+      optional: true
+      description: 寫 cleanup-status.txt，供 upload-run-bundle 收進審計包
+  params:
+    - name: model-name
+      type: string
+      default: ""
+      description: 要拆除的模型名稱；空 = 從 model.yaml 推導
+    - name: model-namespace
+      type: string
+      default: ""
+      description: 模型所在命名空間；空 = 從 model.yaml 的 exposure.namespace 推導
+    - name: config-file
+      type: string
+      default: model.yaml
+      description: 模型定義檔在 model-src 內的檔名（推導目標時使用）
+    - name: fallback-namespace
+      type: string
+      default: ai-sandbox
+      description: 推導不到 namespace 時的後備
+    - name: respect-run-teardown
+      type: string
+      default: ""
+      description: >-
+        空 = 一律執行（tasks 路徑）。
+        非空時對應 Pipeline 的 run-teardown：只有 "true" 才動手，否則記 status=skipped。
+        finally 路徑要傳 $(params.run-teardown)，否則「刻意保留模型」會被兜底刪掉。
+    - name: required
+      type: string
+      default: "true"
+      description: >-
+        true = 拆除失敗讓 Task 失敗（tasks 路徑用，拆不乾淨不該繼續往下走）。
+        false = 只記 status=failed 並寫進審計包（finally 兜底用，不改寫門禁結論）。
+    - name: write-cleanup-status
+      type: string
+      default: "false"
+      description: >-
+        是否寫 cleanup-status.txt（bundle 會讀它）。
+        只有 finally 路徑要 true：若 tasks 路徑也寫，bundle 有機會先讀到那一份
+        （status=torn-down），把「正常路徑」誤記成「兜底生效」。results 兩邊都會寫。
+    - name: delete-namespace
+      type: string
+      default: "false"
+      description: 是否連命名空間一起刪（預設 false，避免誤刪共用沙箱）
+    - name: wait-timeout
+      type: string
+      default: "180"
+      description: 等待 finalizer 釋放的上限（秒）
+  results:
+    - name: cleanup-status
+      description: torn-down / nothing-to-do / skipped / failed / unknown
+    - name: torn-down
+      description: 相容舊欄位（值同 cleanup-status）
+  steps:
+    - name: delete
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL_NAME
+          value: $(params.model-name)
+        - name: P_MODEL_NS
+          value: $(params.model-namespace)
+        - name: P_CONFIG_FILE
+          value: $(params.config-file)
+        - name: P_FALLBACK_NS
+          value: $(params.fallback-namespace)
+        - name: P_RESPECT_TD
+          value: $(params.respect-run-teardown)
+        - name: P_REQUIRED
+          value: $(params.required)
+        - name: P_DEL_NS
+          value: $(params.delete-namespace)
+        - name: P_WAIT_TIMEOUT
+          value: $(params.wait-timeout)
+        - name: P_WRITE_STATUS
+          value: $(params.write-cleanup-status)
+      script: |
+        #!/bin/bash
+        # 不用 set -e：任何失敗都要先寫好 cleanup-status.txt 與 results 再收尾，
+        # 否則 finally 路徑會讓審計包看不到「為什麼沒拆乾淨」。
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        SRC="$(workspaces.model-src.path)"
+        NAME="$P_MODEL_NAME"
+        NS="$P_MODEL_NS"
+        WAIT="$P_WAIT_TIMEOUT"
+        REQUIRED="$P_REQUIRED"
+        # 兩個 workspace 都是 optional：M1/M2/M3 的呼叫端沒綁，這裡要能正常跑
+        CFG=""
+        [ -n "$SRC" ] && CFG="$SRC/$P_CONFIG_FILE"
+        SF=""
+        if [ -n "$ART" ]; then
+          mkdir -p "$ART" 2>/dev/null || true
+          SF="$ART/cleanup-status.txt"
+        else
+          ART="/tmp"   # 只給暫存錯誤檔用，不寫 cleanup-status.txt
+        fi
+        BRIDGE_SUFFIX="-http-bridge"
+
+        emit() {  # emit <status> <target> <elapsed> <note> <exit-code>
+          # 只有 finally 路徑寫檔（bundle 會等這個檔）；tasks 路徑若也寫，
+          # bundle 可能在 finally 覆寫前先讀到 torn-down，把正常路徑誤記成「兜底生效」。
+          if [ "$P_WRITE_STATUS" = "true" ] && [ -n "$SF" ]; then
+            {
+              echo "status=$1"
+              echo "target=$2"
+              echo "elapsed=$3"
+              echo "note=$4"
+            } > "$SF"
+          fi
+          printf '%s' "$1" > "$(results.cleanup-status.path)"
+          printf '%s' "$1" > "$(results.torn-down.path)"
+          local code="$5"
+          if [ "$code" -ne 0 ] && [ "$REQUIRED" != "true" ]; then
+            echo "WARN: 拆除未完成（status=$1），required=false → 不讓 run 失敗；詳見 $SF" >&2
+            return 0
+          fi
+          return "$code"
+        }
+
+        # ── 1. 目標推導（finally 路徑拿不到 results，只能從檔案來）────────────
+        NS_SRC="param"
+        if [ -z "$NAME" ] && [ -f "$CFG" ]; then
+          NAME="$(awk '$0 ~ "^  name:" { sub("^  name:[ ]*", ""); gsub(/^"|"$/, ""); print; exit }' "$CFG")"
+          NS_SRC="config"
+        fi
+        if [ -z "$NS" ]; then
+          if [ -f "$CFG" ]; then
+            NS="$(awk '
+              /^  exposure:/ { inexp=1; next }
+              inexp && /^    [a-z]/ && !/^    namespace:/ { inexp=0 }
+              inexp && /^    namespace:/ { sub(/^    namespace:[ ]*/, ""); gsub(/^"|"$/, ""); print; exit }
+            ' "$CFG")"
+          fi
+          [ -z "$NS" ] && { NS="$P_FALLBACK_NS"; NS_SRC="fallback"; }
+        fi
+
+        echo "== 拆除 $NS/${NAME:-（未知）} =="
+        if [ -z "$NAME" ]; then
+          echo "WARN: 解析不到 model.name（param 空、$CFG 也讀不到）→ 無法判斷要刪什麼" >&2
+          emit unknown "-" 0 "解析不到 model.name（param 與 $CFG 都沒有）" 1
+          exit $?
+        fi
+        TARGET="$NS/$NAME"
+        echo "  目標     : $TARGET（namespace 來源=$NS_SRC）"
+        BRIDGE="${NAME}${BRIDGE_SUFFIX}"
+
+        # ── 2. 尊重「刻意保留」（只在 finally 路徑有意義）────────────────────
+        if [ -n "$P_RESPECT_TD" ] && [ "$P_RESPECT_TD" != "true" ]; then
+          echo "SKIP: run-teardown=$P_RESPECT_TD → 依參數保留 $TARGET"
+          emit skipped "$TARGET" 0 "run-teardown=$P_RESPECT_TD（依參數保留，未清理）" 0
+          exit 0
+        fi
+
+        # ── 3. 是否存在（區分 NotFound 與 forbidden，否則「沒權限」會被當「已清乾淨」）──
+        errf="$ART/cleanup-get.err"; : > "$errf"
+        has_llis=0; has_ref=0; has_bridge=0
+        if oc get llminferenceservice "$NAME" -n "$NS" >/dev/null 2>>"$errf"; then
+          has_llis=1
+        elif grep -qi 'forbidden' "$errf" 2>/dev/null; then
+          echo "ERROR: 讀不到 LLMInferenceService $TARGET —— RBAC 不足" >&2
+          sed 's/^/    /' "$errf" >&2 || true
+          emit failed "$TARGET" 0 "RBAC forbidden（get llminferenceservice）" 1
+          exit $?
+        fi
+        if oc get maasmodelref "$NAME" -n "$NS" >/dev/null 2>>"$errf"; then
+          has_ref=1
+        elif grep -qi 'forbidden' "$errf" 2>/dev/null; then
+          echo "ERROR: 讀不到 MaaSModelRef $TARGET —— RBAC 不足" >&2
+          emit failed "$TARGET" 0 "RBAC forbidden（get maasmodelref）" 1
+          exit $?
+        fi
+        if oc get deployment "$BRIDGE" -n "$NS" >/dev/null 2>&1; then
+          has_bridge=1
+        fi
+
+        if [ $((has_llis + has_ref + has_bridge)) -eq 0 ]; then
+          echo "OK: $TARGET 沒有任何殘留 → 無事可做"
+          emit nothing-to-do "$TARGET" 0 "無殘留（正常路徑已清，或本來就沒建）" 0
+          exit 0
+        fi
+        echo "  發現     : LLMInferenceService=$has_llis MaaSModelRef=$has_ref Bridge=$has_bridge"
+
+        # ── 4. 刪除（順序與安裝相反）─────────────────────────────────────────
+        if [ "$has_bridge" -eq 1 ]; then
+          for obj in "deployment/${BRIDGE}" "service/${BRIDGE}" "configmap/${BRIDGE}"; do
+            oc delete "$obj" -n "$NS" --ignore-not-found 2>>"$errf" \
+              && echo "  已送出刪除：$obj" \
+              || echo "WARN: 刪除 $obj 失敗（詳見 $errf）" >&2
+          done
+        fi
+        if [ "$has_ref" -eq 1 ]; then
+          oc delete maasmodelref "$NAME" -n "$NS" --ignore-not-found 2>>"$errf" \
+            && echo "  已送出刪除：MaaSModelRef/$NAME" \
+            || echo "WARN: 刪除 MaaSModelRef 失敗（詳見 $errf）" >&2
+        fi
+        if [ "$has_llis" -eq 1 ]; then
+          oc delete llminferenceservice "$NAME" -n "$NS" --ignore-not-found 2>>"$errf" \
+            && echo "  已送出刪除：LLMInferenceService/$NAME" \
+            || echo "WARN: 刪除 LLMInferenceService 失敗（詳見 $errf）" >&2
+        fi
+
+        # ── 5. 等 finalizer 釋放 ────────────────────────────────────────────
+        elapsed=0; remain=1
+        while [ "$elapsed" -lt "$WAIT" ]; do
+          remain=0
+          oc get llminferenceservice "$NAME" -n "$NS" >/dev/null 2>&1 && remain=$((remain + 1))
+          oc get maasmodelref "$NAME" -n "$NS" >/dev/null 2>&1 && remain=$((remain + 1))
+          [ "$remain" -eq 0 ] && break
+          sleep 5
+          elapsed=$((elapsed + 5))
+          [ $((elapsed % 20)) -eq 0 ] && echo "  …已等待 ${elapsed}s／${WAIT}s（仍有 ${remain} 個資源）"
+        done
+
+        if [ "$remain" -ne 0 ]; then
+          echo "ERROR: 仍有 $remain 個資源未消失（可能卡 finalizer）" >&2
+          oc get llminferenceservice,maasmodelref "$NAME" -n "$NS" >&2 || true
+          emit failed "$TARGET" "$elapsed" "資源未消失（卡 finalizer？）" 1
+          exit $?
+        fi
+
+        echo "OK: $TARGET 已清空（耗時 ${elapsed}s）"
+        emit torn-down "$TARGET" "$elapsed" "已刪除（LlmInferenceService / MaaSModelRef / 明文橋）" 0
+
+        # ── 6. 選配：連命名空間一起刪 ───────────────────────────────────────
+        if [ "$P_DEL_NS" = "true" ]; then
+          echo "刪除命名空間 $NS …"
+          oc delete namespace "$NS" --ignore-not-found
+        fi

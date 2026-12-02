@@ -1,0 +1,35 @@
+# `modelops-model-viewer` —— 授權給「模型使用者」的最小控制面角色
+#
+# 為什麼不用內建 `view`：
+#   `view` 是命名空間級的大禮包（幾乎所有資源的讀取），對「只想看到並試用某個模型」的人來說
+#   權限面過寬 —— 例如能看到該 ns 裡所有 ConfigMap/Secret 的**元資料**、任何工作負載。
+#   這裡只給「看到模型、看到它的 Service、看到它的 Pod 是否就緒」三件事。
+#
+# ⚠️ 這是**控制面**權限，不是資料面隔離：
+#   k8s RBAC 決定「能不能讀/改 API 物件」，不決定「能不能對模型發 /v1/completions」。
+#   沙箱/staging 走叢集內直連，因此能起 Pod 的人本來就打得通 —— 真正的按消費者鑑權、
+#   配額與審計在 Phase 3 由 MaaS 網關（AuthPolicy + API key + Subscription）負責。
+#
+# 刻意不給的：
+#   pods/log        日誌可能含 prompt 與模型輸出（個資/敏感內容），屬維運權限
+#   secrets         view 也不給內容，但這裡連元資料都不給
+#   deployments     KServe 自管的副本，使用者不需要直接操作
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: modelops-model-viewer
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  # 模型本體（狀態、URL、conditions）
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["llminferenceservices"]
+    verbs: ["get", "list", "watch"]
+  # 模型的 Service（Dashboard 顯示端點、使用者自建 client 時參考）
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  # Pod 狀態（只讀，用於判斷模型是否就緒；不含 logs）
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]

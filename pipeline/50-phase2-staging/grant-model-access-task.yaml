@@ -1,0 +1,170 @@
+# grant-model-access —— Phase 2 切片 B（#11）：把 staging 模型授權給指定使用者/群組
+#
+# 對應原版 ModelOps 的 grant-model-access：讓模型在 RHOAI Dashboard 對指定對象可見。
+#
+# 設計邊界（刻意保守）：
+#   1. **只給控制面最小讀取**：預設 `modelops-model-viewer`（只讀 LLMInferenceService /
+#      Service / Pod 狀態，見 rbac-model-viewer.yaml），不是內建 `view`（那是整個命名空間
+#      的讀取面）。切片 B 的目的是「看得到、能試用」，不是給寫入或改設定。
+#
+#   ⚠️ 這是控制面權限，不是資料面隔離：能否呼叫 /v1/completions 由網路與 Phase 3 網關決定。
+#   2. **命名空間必須以 `ai-` 開頭**：這是防止手滑把 staging 授權打到生產命名空間
+#      （`llm` / `models-as-a-service`）。寧可拒絕，也不要「剛好成功」。
+#   3. **subjects 必須明確**：空字串 = 什麼都不做（記 grants-created=0），
+#      不是「授權給所有人」。`group:` 前綴表示 Group，其餘視為 User。
+#   4. **不做白名單資料庫**：白名單屬於組織政策，寫死在 Task 裡會過期；
+#      這裡只做格式驗證 + 命名空間守門，真正的名單由呼叫端（PipelineRun）決定。
+#
+# 為什麼用 RoleBinding 而不是改 LLMInferenceService：
+#   模型是 namespace 內資源，`view` 授權即可在 Dashboard 看到並呼叫；
+#   不需要（也不該）在模型物件上掛 ACL —— 那會讓治理狀態散在模型 spec 裡。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: grant-model-access
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 在 ai-* 命名空間建立 RoleBinding，把模型（含其 Service）授權給指定 user/group
+  params:
+    - name: model-name
+      type: string
+      description: 模型名稱（只用於命名 RoleBinding 與記錄）
+    - name: model-namespace
+      type: string
+      default: ai-staging
+      description: 目標命名空間；**必須以 ai- 開頭**
+    - name: subjects
+      type: string
+      default: ""
+      description: >-
+        逗號分隔；`group:team-a` 表示 Group，其餘視為 User（例：alice,group:ml-reviewers）。
+        空 = 不做任何授權（grants-created=0）。
+    - name: role
+      type: string
+      default: modelops-model-viewer
+      description: >-
+        授權角色名稱。預設 modelops-model-viewer = 只讀「模型 + Service + Pod 狀態」的最小控制面角色
+        （定義見 rbac-model-viewer.yaml）。用內建 `view` 會連帶給出整個命名空間的讀取面，不建議。
+    - name: role-kind
+      type: string
+      default: ClusterRole
+      description: roleRef 的 kind（ClusterRole / Role）；跨命名空間共用時用 ClusterRole
+    - name: binding-name
+      type: string
+      default: ""
+      description: RoleBinding 名稱；空 = <model-name>-access
+  results:
+    - name: grants-created
+      description: 實際綁定的 subject 數量（0 = 未指定或全部被跳過）
+    - name: binding-name
+      description: 建立/更新的 RoleBinding 名稱（未做事時為空）
+    - name: access-status
+      description: granted / skipped / failed
+  steps:
+    - name: grant
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL
+          value: $(params.model-name)
+        - name: P_NS
+          value: $(params.model-namespace)
+        - name: P_SUBJECTS
+          value: $(params.subjects)
+        - name: P_ROLE
+          value: $(params.role)
+        - name: P_ROLE_KIND
+          value: $(params.role-kind)
+        - name: P_BINDING
+          value: $(params.binding-name)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        MODEL="$P_MODEL"
+        NS="$P_NS"
+        SUBJECTS_RAW="$P_SUBJECTS"
+        ROLE="${P_ROLE:-modelops-model-viewer}"
+        ROLE_KIND="${P_ROLE_KIND:-ClusterRole}"
+        BINDING="${P_BINDING:-${MODEL}-access}"
+
+        done_with() {  # done_with <status> <grants> <binding> <exit-code> <msg...>
+          local st="$1" n="$2" bn="$3" code="$4"; shift 4
+          printf '%s' "$st" > "$(results.access-status.path)"
+          printf '%s' "$n" > "$(results.grants-created.path)"
+          printf '%s' "$bn" > "$(results.binding-name.path)"
+          if [ "$code" -eq 0 ]; then echo "$*"; else echo "ERROR: $*" >&2; fi
+          return "$code"
+        }
+
+        echo "== 授權：$NS/$MODEL =="
+
+        # ── 1. 命名空間守門（fail-closed）──────────────────────────────
+        case "$NS" in
+          ai-*) : ;;
+          *) done_with failed 0 "" 1 "命名空間 '$NS' 不以 ai- 開頭 → 拒絕授權（避免誤授到生產命名空間）"
+             exit $? ;;
+        esac
+        if ! oc get namespace "$NS" >/dev/null 2>&1; then
+          done_with failed 0 "" 1 "命名空間 $NS 不存在或無權限讀取"
+          exit $?
+        fi
+
+        # ── 2. subjects 解析（空 = 不做，不是「授權給所有人」）──────────
+        SUBJECTS_RAW="$(printf '%s' "$SUBJECTS_RAW" | tr -d '[:space:]')"
+        if [ -z "$SUBJECTS_RAW" ]; then
+          done_with skipped 0 "" 0 "subjects 為空 → 不做任何授權（grants-created=0）"
+          exit $?
+        fi
+
+        entries=(); bad=()
+        IFS=',' read -r -a _list <<< "$SUBJECTS_RAW"
+        for s in "${_list[@]}"; do
+          [ -z "$s" ] && continue
+          case "$s" in
+            group:?*) entries+=("Group|${s#group:}") ;;
+            *:*)      bad+=("$s") ;;   # user:/serviceaccount: 等前綴不支援 → 明確拒絕，不猜
+            *)        entries+=("User|$s") ;;
+          esac
+        done
+        if [ "${#bad[@]}" -gt 0 ]; then
+          done_with failed 0 "" 1 "不支援的 subject 前綴：${bad[*]}（只接受 name 或 group:name）"
+          exit $?
+        fi
+        if [ "${#entries[@]}" -eq 0 ]; then
+          done_with skipped 0 "" 0 "subjects 解析後為空 → 不做任何授權"
+          exit $?
+        fi
+
+        # ── 3. 產生並套用 RoleBinding（冪等：apply 而非 create）──────────
+        {
+          echo "apiVersion: rbac.authorization.k8s.io/v1"
+          echo "kind: RoleBinding"
+          echo "metadata:"
+          echo "  name: $BINDING"
+          echo "  namespace: $NS"
+          echo "  labels:"
+          echo "    app.kubernetes.io/managed-by: ai-model-governance-flow"
+          echo "    governance.modelops/model: $MODEL"
+          echo "roleRef:"
+          echo "  apiGroup: rbac.authorization.k8s.io"
+          echo "  kind: $ROLE_KIND"
+          echo "  name: $ROLE"
+          echo "subjects:"
+          for e in "${entries[@]}"; do
+            kind="${e%%|*}"; name="${e#*|}"
+            echo "  - kind: $kind"
+            echo "    name: $name"
+            echo "    apiGroup: rbac.authorization.k8s.io"
+          done
+        } > /tmp/rb.yaml
+
+        if ! out="$(oc apply -f /tmp/rb.yaml 2>&1)"; then
+          echo "$out" >&2
+          done_with failed 0 "$BINDING" 1 "建立 RoleBinding 失敗（RBAC 不足？）"
+          exit $?
+        fi
+        echo "  $out"
+
+        done_with granted "${#entries[@]}" "$BINDING" 0 \
+          "OK: $BINDING 綁定 ${#entries[@]} 個 subject（role=$ROLE）"

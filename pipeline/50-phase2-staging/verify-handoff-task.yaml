@@ -1,0 +1,245 @@
+# verify-handoff —— Phase 2 的第一關：確認「這次晉級有據」
+#
+# 要解決的問題（2026-11-19）：
+#   Phase 2 原本靠人從 Phase 1 的 bundle 手抄 phase1-run-id / gate-result / approval-decision。
+#   那是整條鏈上唯一「人可能抄錯」的環節，而且抄錯不會有任何機制發現
+#   （把 rejected 的 run 抄成 approved，Registry 也會照收）。
+#
+# 做法：
+#   Phase 1 尾端產出 `handoff.json`（gate/security/approval/bundle_uri 一應俱全）；
+#   本 Task 從 S3 取回、**逐項比對**（model、run-id、gate=passed、approval=approved），
+#   通過才把值輸出給下游。「校驗通過」本身就成為晉級證據，寫進 handoff-verified.json。
+#
+# 為什麼要有 required=false 模式：
+#   示範/離線環境可能還沒跑過 Phase 1（或 S3 不可達）。此時記 verified=false、reason 明確，
+#   讓流程繼續（由 register 的 gate/approval 顯示 n/a）——而不是讓整條 staging 跑不動。
+#   正式環境請設 required=true：沒有交接檔就不准進 staging。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-handoff
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 取回 Phase 1 的 handoff.json 並逐項校驗（model / run-id / gate / approval）
+  workspaces:
+    - name: artifacts
+      description: 寫 handoff-verified.json（供 upload-run-bundle 收進審計包）
+  params:
+    - name: phase1-run-id
+      type: string
+      default: ""
+      description: 要驗的 Phase 1 run；空 = 沒有交接來源
+    - name: model-name
+      type: string
+    - name: bucket
+      type: string
+      default: modelops-artifacts
+    - name: prefix
+      type: string
+      default: runs
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+    - name: required
+      type: string
+      default: "false"
+      description: >-
+        true = 沒有 handoff 或校驗不通過就讓 run 失敗（正式環境用）；
+        false = 記 verified=false 並繼續（示範/離線環境）
+    - name: require-human-approver
+      type: string
+      default: "false"
+      description: >-
+        true = 審批人不能是 `auto-approve`（測試捷徑）才准進 staging。
+        `auto-approve` 只是驗證流程用的，它的 decision 也是 approved —— 若不區分，
+        自動批准就能偽裝成人批准。正式環境請設 true。
+  results:
+    - name: verified
+      description: true / false
+    - name: gate-result
+      description: 校驗通過後取自 handoff（給 register-model 用）
+    - name: approval-decision
+      description: 同上（approved 才可能通過）
+    - name: security-pass
+      description: GATE2 的 pass（可為 null）
+    - name: security-asr
+      description: GATE2 的 attack_success_rate（可為 null）
+    - name: handoff-uri
+      description: handoff.json 在 S3 的位置
+    - name: approval-approver
+      description: 審批人（auto-approve = 測試捷徑，不是真人）
+    - name: reason
+      description: 未通過時的原因
+  steps:
+    - name: verify
+      image: quay.io/rhtw/tools:1.2.0
+      env:
+        - name: MC_CONFIG_DIR
+          value: /tmp/mc
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        P1="$(params.phase1-run-id)"
+        MODEL="$(params.model-name)"
+        BUCKET="$(params.bucket)"
+        PREFIX="$(params.prefix)"
+        SEC_NS="$(params.s3-secret-ns)"
+        SEC_NAME="$(params.s3-secret-name)"
+        REQUIRED="$(params.required)"
+        REQ_HUMAN="$(params.require-human-approver)"
+        APR_APPROVER=""   # 審批人（auto-approve = 測試捷徑）
+        HO_URI=""; [ -n "$P1" ] && HO_URI="s3://$BUCKET/$PREFIX/$MODEL/$P1/handoff.json"
+        mkdir -p "$ART" "$MC_CONFIG_DIR"
+
+        json_get()  { printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'; }
+        json_num()  { printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*-\{0,1\}[0-9][0-9.eE+-]*" | head -1 | sed -e 's/^[^:]*:[[:space:]]*//'; }
+        json_bool() { printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\(true\|false\)" | head -1 | sed -e 's/^[^:]*:[[:space:]]*//'; }
+
+        emit() {  # emit <verified> <gate> <approval> <sec-pass> <sec-asr> <uri> <reason> <exit>
+          local _v="${1:-}" _g="${2:-}" _a="${3:-}" _sp="${4:-}" _sa="${5:-}"
+          local _u="${6:-}" _r="${7:-}" _rc="${8:-1}"
+          printf '%s' "$_v" > "$(results.verified.path)"
+          printf '%s' "$_g" > "$(results.gate-result.path)"
+          printf '%s' "$_a" > "$(results.approval-decision.path)"
+          printf '%s' "$_sp" > "$(results.security-pass.path)"
+          printf '%s' "$_sa" > "$(results.security-asr.path)"
+          printf '%s' "$_u" > "$(results.handoff-uri.path)"
+          printf '%s' "$_r" > "$(results.reason.path)"
+          printf '%s' "$APR_APPROVER" > "$(results.approval-approver.path)"
+          if [ "$_rc" -eq 0 ]; then echo "${_r:-OK}"; else echo "ERROR: ${_r:-failed}" >&2; fi
+          return "$_rc"
+        }
+
+        # 校驗結果落檔（無論通過與否，審計包裡都要看得到「驗了什麼、為什麼沒過」）
+        write_record() {  # write_record <verified> <gate> <approval> <sec-pass> <sec-asr> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.handoff-verified/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"phase1_run_id\": \"$P1\","
+            echo "  \"handoff_uri\": \"$HO_URI\","
+            echo "  \"verified\": $1,"
+            echo "  \"gate_result\": ${2:-null},"
+            echo "  \"approval_decision\": ${3:-null},"
+            echo "  \"approval_approver\": \"${APR_APPROVER:-}\","
+            echo "  \"security\": {\"pass\": ${4:-null}, \"attack_success_rate\": ${5:-null}},"
+            echo "  \"reason\": \"${6:-}\","
+            echo "  \"verified_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/handoff-verified.json"
+        }
+
+        echo "== 交接校驗：${P1:-（未指定 phase1-run-id）} =="
+
+        # ── 1. 沒有交接來源 ────────────────────────────────────────────
+        if [ -z "$P1" ]; then
+          R="未指定 phase1-run-id → 無法確認這次晉級有據（gate/approval 會記 n/a）"
+          write_record false 'null' 'null' 'null' 'null' "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "" "$R；required=true → 不允許無據晉級" 1; exit $?; fi
+          emit false "" "" "" "" "" "WARN: $R" 0; exit $?
+        fi
+
+        # ── 2. 取回 handoff.json ──────────────────────────────────────
+        if ! command -v mc >/dev/null 2>&1; then
+          R="鏡像內沒有 mc，無法讀取 $HO_URI"
+          write_record false 'null' 'null' 'null' 'null' "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+
+        # 與 upload-run-bundle 用同一組 key（AWS_S3_ENDPOINT / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY）
+        ak="$(oc get secret "$SEC_NAME" -n "$SEC_NS" -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' 2>/dev/null | base64 -d || true)"
+        sk="$(oc get secret "$SEC_NAME" -n "$SEC_NS" -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' 2>/dev/null | base64 -d || true)"
+        ep="$(oc get secret "$SEC_NAME" -n "$SEC_NS" -o jsonpath='{.data.AWS_S3_ENDPOINT}' 2>/dev/null | base64 -d || true)"
+        if [ -z "$ak" ] || [ -z "$sk" ] || [ -z "$ep" ]; then
+          R="取不到 S3 憑證（Secret $SEC_NS/$SEC_NAME 需含 AWS_S3_ENDPOINT / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY）"
+          write_record false 'null' 'null' 'null' 'null' "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+        if ! mc alias set s3 "$ep" "$ak" "$sk" --api S3v4 > "$ART/handoff-mc.log" 2>&1; then
+          R="mc alias 設定失敗（endpoint=$ep）"
+          write_record false 'null' 'null' 'null' 'null' "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+
+        if ! mc cat "s3/$BUCKET/$PREFIX/$MODEL/$P1/handoff.json" > "$ART/handoff.json" 2>"$ART/handoff.err"; then
+          R="取不到 $HO_URI（$(head -c 160 "$ART/handoff.err" 2>/dev/null | tr '\n' ' ')）"
+          rm -f "$ART/handoff.json"
+          write_record false 'null' 'null' 'null' 'null' "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+        HO="$(cat "$ART/handoff.json")"
+
+        # ── 3. 逐項比對（少一項都不算「有據」）────────────────────────
+        h_model="$(json_get model "$HO")"
+        h_run="$(json_get phase1_run_id "$HO")"
+        h_gate="$(json_get gate_result "$HO")"
+        h_appr="$(json_get decision "$HO")"
+        APR_APPROVER="$(json_get approver "$HO")"
+        h_spass="$(json_bool pass "$HO")"
+        h_sasr="$(json_num attack_success_rate "$HO")"
+        gp=""; [ -n "$h_gate" ] && gp="\"$h_gate\""
+        ap=""; [ -n "$h_appr" ] && ap="\"$h_appr\""
+
+        if [ "$h_model" != "$MODEL" ]; then
+          R="交接檔的 model=$h_model 與本次 $MODEL 不符（可能拿錯 run）"
+          write_record false "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+        if [ "$h_run" != "$P1" ]; then
+          R="交接檔的 phase1_run_id=$h_run 與指定 $P1 不符"
+          write_record false "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "$R"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "" "" "$HO_URI" "$R" 1; exit $?; fi
+          emit false "" "" "" "" "$HO_URI" "WARN: $R" 0; exit $?
+        fi
+
+        echo "  gate        : ${h_gate:-（空）}"
+        echo "  approval    : ${h_appr:-（空）}"
+        echo "  security    : pass=${h_spass:-null} asr=${h_sasr:-null}"
+
+        if [ "$h_gate" != "passed" ]; then
+          R="Phase 1 的 GATE1 不是 passed（${h_gate:-空}）→ 不該進 staging"
+          write_record false "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "$R"
+          emit false "$h_gate" "$h_appr" "${h_spass:-}" "${h_sasr:-}" "$HO_URI" "$R" 1
+          exit $?
+        fi
+        if [ "$h_appr" != "approved" ]; then
+          R="Phase 1 的審批是 ${h_appr:-（空）}，不是 approved → 不該進 staging"
+          write_record false "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "$R"
+          emit false "$h_gate" "$h_appr" "${h_spass:-}" "${h_sasr:-}" "$HO_URI" "$R" 1
+          exit $?
+        fi
+        # 審批人不能是測試捷徑：auto-approve 的 decision 也是 approved，
+        # 若不區分，「自動批准」就會偽裝成「人批准」進入 staging（2026-11-19 實測踩到）。
+        if [ "$REQ_HUMAN" = "true" ]; then
+          case "$APR_APPROVER" in
+            ""|auto-approve|auto|system)
+              R="審批人為 ${APR_APPROVER:-（空）}，不是真人（require-human-approver=true）→ 不該進 staging"
+              write_record false "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "$R"
+              emit false "$h_gate" "$h_appr" "${h_spass:-}" "${h_sasr:-}" "$HO_URI" "$R" 1
+              exit $? ;;
+          esac
+        fi
+
+        # GATE2 若確實跑過且不通過，也不該進 staging（passed=null 表示沒跑，另由 Phase 1 的
+        # security-required 決定，這裡不重複判斷）
+        if [ "$h_spass" = "false" ]; then
+          R="Phase 1 的 GATE2 pass=false（ASR=${h_sasr:-?}）→ 不該進 staging"
+          write_record false "$gp" "$ap" "$h_spass" "${h_sasr:-null}" "$R"
+          emit false "$h_gate" "$h_appr" "$h_spass" "${h_sasr:-}" "$HO_URI" "$R" 1
+          exit $?
+        fi
+
+        R="交接校驗通過：gate=$h_gate approval=$h_appr security_pass=${h_spass:-null} asr=${h_sasr:-null}"
+        write_record true "$gp" "$ap" "${h_spass:-null}" "${h_sasr:-null}" "ok"
+        emit true "$h_gate" "$h_appr" "${h_spass:-}" "${h_sasr:-}" "$HO_URI" "$R" 0

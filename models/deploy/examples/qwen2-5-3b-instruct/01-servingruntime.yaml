@@ -1,0 +1,47 @@
+# ServingRuntime：vLLM（GPU）
+#
+# 為什麼要自己建一個（而不是用 Dashboard 建的 llama-32 / llama-32-fp8）：
+#   那兩個是「每個模型一份 runtime」，內含 `--served-model-name=llama32`。
+#   重用它們會讓新模型的 served name 變成 llama32，請求一定 404。
+#   所以自定義模型 = 自定義 runtime + InferenceService，兩者名稱對齊。
+#
+# 鏡像與參數取自叢集現有可用的 vLLM runtime（2026-11-25 實測可用）。
+apiVersion: serving.kserve.io/v1alpha1
+kind: ServingRuntime
+metadata:
+  name: qwen25-3b
+  namespace: ai501
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: model-serving
+  annotations:
+    openshift.io/display-name: "vLLM (Qwen2.5-3B-Instruct, GPU)"
+    prometheus.io/path: /metrics
+    prometheus.io/port: "8080"
+spec:
+  # 單模型服務
+  multiModel: false
+  supportedModelFormats:
+    - name: vLLM
+      autoSelect: true
+  containers:
+    - name: kserve-container
+      image: registry.redhat.io/rhaiis/vllm-cuda-rhel9@sha256:094db84a1da5e8a575d0c9eade114fa30f4a2061064a338e3e032f3578f8082a
+      command:
+        - python
+        - -m
+        - vllm.entrypoints.openai.api_server
+      args:
+        - --port=8080
+        - --model=/mnt/models
+        # ⚠️ 這就是請求裡的 model 欄位，必須與 verify.sh 的 EXPECT_ID 一致
+        - --served-model-name=qwen25-3b
+        # A10G(Ampere) 沒有 FP8，用 bfloat16
+        - --dtype=half
+      env:
+        # 權重下載/編譯快取放 /tmp，避免撐爆容器根目錄
+        - name: HF_HOME
+          value: /tmp/hf_home
+      ports:
+        - containerPort: 8080
+          protocol: TCP

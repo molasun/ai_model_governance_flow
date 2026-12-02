@@ -1,0 +1,43 @@
+# MLflow 實例（RHOAI 3.5，cluster-scoped）
+#
+# 三個關鍵決策：
+#   1. 產物（artifacts）走 S3，backend 仍是 sqlite → 先不引入 MLflow 專用 PG
+#   2. 憑證不走 patch Deployment，改用 CR 原生的 envFrom / env
+#      （RHOAI 3.5 的 MLflow CR 支援這兩個欄位，因此無需動 operator 產物）
+#   3. 移除原清單的 spec.serviceAccountName：上游只有 serviceAccountAnnotations，
+#      SA 由 operator 產生；寫錯欄位會被 CRD 剪掉或直接拒絕
+#
+# 限制（demo 可接受、正式要改）：
+#   - sqlite + RWO 卷 = 單副本；Pod 漂移到其他節點時需重新掛載同一顆卷
+#   - spec.storage.accessModes / 容量「建立後不可原地變更」→ 首次就要定對
+apiVersion: mlflow.opendatahub.io/v1
+kind: MLflow
+metadata:
+  name: mlflow
+  labels:
+    app.kubernetes.io/name: mlflow
+    app.kubernetes.io/part-of: ai-model-governance-flow
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  replicas: 1
+  # 後端儲存（實驗/run 的中繼資料）留在本地 sqlite
+  backendStoreUri: sqlite:////mlflow/mlflow.db
+  # 模型註冊的中繼資料獨立一個檔案，避免與 backend 爭用同一個 sqlite
+  registryStoreUri: sqlite:////mlflow/mlflow-registry.db
+  # 產物存到 MinIO（bucket 必須先存在，install_mlflow.sh 會先檢查）
+  artifactsDestination: s3://mlflow/artifacts
+  serveArtifacts: true
+  envFrom:
+    - secretRef:
+        name: mlflow-s3-credentials
+  env:
+    - name: MLFLOW_S3_ENDPOINT_URL
+      valueFrom:
+        secretKeyRef:
+          name: mlflow-s3-credentials
+          key: MLFLOW_S3_ENDPOINT_URL
+  storage:
+    accessModes:
+      - ReadWriteOnce
+    requests:
+      storage: 10Gi

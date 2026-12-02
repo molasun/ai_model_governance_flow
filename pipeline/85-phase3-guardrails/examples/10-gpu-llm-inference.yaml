@@ -1,0 +1,98 @@
+# 在「有 GPU 的外部叢集」用 KServe 部署一個會說話的模型（給護欄當對端）
+#
+# 依 2026-11-25 預檢結果調整：
+#   - GPU 是 A10G(24G) ×2 + T4(16G) ×1 → **不支援 FP8**（只有 Ada/Hopper 支援）
+#     → 一律 bf16。原「llama32-fp8」這個名字在這套硬體上不成立，改用 llama32-3b。
+#   - 叢集有 llminferenceservice CRD + llmisvc-controller-manager → 走 KServe LLM 路徑
+#     （不用 Model Registry 一鍵部署：那條路產物是 InferenceService，接不上 MaaS/我們的鏈）
+#   - 叢集**沒有 MaaS** → 這台只負責「把模型跑起來 + 給一個 Route」，
+#     憑據注入留給另一叢集的 bridge（見 03-llama32-bridge.yaml）
+#   - Gateway 用既有的 `openshift-ingress/data-science-gateway`
+#
+# 為什麼預設用 Qwen2.5-3B-Instruct：
+#   `meta-llama/*` 在 HF 是 gated，這台叢集又沒有 HF token Secret → 要立刻能跑就選非 gated。
+#   想用 Llama 3.2 3B：把 uri 換成 hf://meta-llama/Llama-3.2-3B-Instruct 並取消下面 HF_TOKEN 的註解。
+#
+# 用法：
+#   KUBECONFIG=~/.kube/gpu oc apply -f 10-gpu-llm-inference.yaml
+#   KUBECONFIG=~/.kube/gpu oc get llminferenceservice -n llm -w
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+---
+apiVersion: serving.kserve.io/v1alpha2
+kind: LLMInferenceService
+metadata:
+  name: llama32-3b
+  namespace: llm
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: guardrails-backend
+spec:
+  model:
+    # 非 gated，約 6.2GB；換 Llama 記得同時換 HF_TOKEN
+    uri: hf://Qwen/Qwen2.5-3B-Instruct
+    name: llama32-3b
+  replicas: 1
+
+  # Gateway 已存在（Programmed=True），交給它建 HTTPRoute；route 留空即可
+  router:
+    gateway:
+      refs:
+        - name: data-science-gateway
+          namespace: openshift-ingress
+    route: {}
+
+  template:
+    # 只用 A10G（g5）節點：T4 只有 16G 且算力弱，容易 OOM/超時
+    nodeSelector:
+      node.kubernetes.io/instance-type: g5.2xlarge
+    containers:
+      - name: main
+        # 不指定 image，讓 llmisvc 用它的預設 vLLM 執行時；
+        # 若 Pod 因 image 拉不到而失敗，再顯式指定（見檔尾註解）
+        args:
+          - --model=/mnt/models
+          - --served-model-name=llama32-3b
+          - --dtype=bfloat16            # A10G(Ampere) 沒有 FP8，別寫 float8
+          - --max-model-len=8192
+          - --gpu-memory-utilization=0.90
+          - --disable-log-requests
+        resources:
+          requests:
+            cpu: "2"
+            memory: 8Gi
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "4"
+            memory: 16Gi
+            nvidia.com/gpu: "1"
+        # 3B 首次載入要 1~3 分鐘；沒有 startupProbe 會被 readiness 判死
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8000
+            scheme: HTTPS
+          periodSeconds: 10
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+            scheme: HTTPS
+          periodSeconds: 10
+        # ── gated 模型才需要（Llama 3.2）──────────────────────────
+        # env:
+        #   - name: HF_TOKEN
+        #     valueFrom:
+        #       secretKeyRef:
+        #         name: hf-token
+        #         key: token
+#
+# 若要顯式指定執行時鏡像（llmisvc 預設拉不到時）：
+#   oc get configmap -n redhat-ods-applications llmisvc-config -o yaml | grep -i image
+#   → 把 image 填進 spec.template.containers[0].image

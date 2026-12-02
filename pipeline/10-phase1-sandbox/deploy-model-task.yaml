@@ -1,0 +1,542 @@
+# deploy-model —— Phase 1 第二步：在沙箱部署模型
+#
+# 職責：把 resolve-model 解析出的 name/namespace，部署成
+#   LLMInferenceService（模型本體）+ MaaSModelRef（進入 MaaS 治理的入口）。
+#
+# M1 的實作取捨：
+#   直接 `oc apply` 內聯清單（清單內容與 scripts/lib/model-render.sh 的 simulated 渲染一致），
+#   不呼叫 install_model.sh —— 因為腳本需要整個 repo（scripts/ + models/ + platform-config/）
+#   在容器內，M1 先不引入 workspace/PVC 傳程式碼的複雜度。
+#   → M2 會改為「workspace 掛 repo + 呼叫 install_model.sh」，屆時本 Task 只換 step 內容，
+#     參數與 result 契約不變（這就是把它獨立成 Task 的價值）。
+#
+# 刻意不含：治理（MaaSAuthPolicy / MaaSSubscription）—— M1 只驗證「部署 → 拆除」，
+#   治理屬 M3（Phase 3 MaaS）。因此本階段部署的模型「可被 MaaS 看到但不對外授權」。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deploy-model
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 在沙箱命名空間部署 simulated 模型（LLMInferenceService + MaaSModelRef）
+  params:
+    - name: model-name
+      type: string
+      description: 模型名稱（來自 resolve-model）
+    - name: model-namespace
+      type: string
+      description: 目標命名空間（來自 resolve-model）
+    - name: model-display-name
+      type: string
+      default: ""
+      description: 顯示名稱（空則沿用 model-name）
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+      description: 模型 HTTPRoute 要掛上的 Gateway
+    - name: gateway-namespace
+      type: string
+      default: openshift-ingress
+    - name: simulator-model
+      type: string
+      default: facebook/opt-125m
+      description: 模擬器對外宣稱的 model id
+    - name: simulator-image
+      type: string
+      default: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1
+    - name: wait-timeout
+      type: string
+      default: "300"
+      description: 等待 LLMInferenceService Ready 的上限（秒）
+    - name: create-maasmodelref
+      type: string
+      default: "true"
+      description: 是否同時建立 MaaSModelRef（註冊進 MaaS 治理）。沙箱只驗模型本身時設 false
+    - name: url-preference
+      type: string
+      default: "cluster"
+      description: >-
+        下游拿哪個位址：cluster = 叢集內 workload Service（        沙箱評測／紅隊用，不依賴 MaaS 網關）；
+        external = status.url 的對外位址（Phase 3 / MaaS 對外服務才用）。
+    # ── 資源規格（空 = 沿用內建預設，保持既有行為）────────────────
+    # 這些是「照什麼規格部署」，與 GPU advisor 的「該不該／需要什麼 GPU」不同層；
+    # advisor 的 rightsize 建議未來也是往這幾個參數灌。
+    - name: replicas
+      type: string
+      default: ""
+      description: 副本數（空 = 1）
+    - name: cpu-request
+      type: string
+      default: ""
+      description: CPU request（k8s quantity，空 = 100m）
+    - name: cpu-limit
+      type: string
+      default: ""
+      description: CPU limit（空 = 500m）
+    - name: memory-request
+      type: string
+      default: ""
+      description: 記憶體 request（空 = 256Mi）
+    - name: memory-limit
+      type: string
+      default: ""
+      description: 記憶體 limit（空 = 512Mi）
+        ⚠️ 沙箱階段若用 external，只要 MaaS 網關那條路徑沒有後端（例如 create-maasmodelref=false
+        沒有註冊），就會穩定回 503 —— 那不是「還沒就緒」，重試再久也不會好（2026-11-16 實測）。
+  results:
+    - name: deployed
+      description: 部署結果（deployed / already-ready）
+    - name: model-url
+      description: 依 url-preference 選出的位址（cluster 優先，拿不到才退回 external）
+    - name: model-url-external
+      description: 對外位址（status.url；沙箱可能為空或不可用）
+    - name: model-url-cluster
+      description: 叢集內 workload Service 位址（沙箱評測／紅隊應打這個）
+  steps:
+    - name: apply
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: MODEL_NAME
+          value: $(params.model-name)
+        - name: MODEL_NS
+          value: $(params.model-namespace)
+        - name: MODEL_DISPLAY
+          value: $(params.model-display-name)
+        - name: GW_NAME
+          value: $(params.gateway-name)
+        - name: GW_NS
+          value: $(params.gateway-namespace)
+        - name: SIM_MODEL
+          value: $(params.simulator-model)
+        - name: SIM_IMAGE
+          value: $(params.simulator-image)
+        - name: WAIT_TIMEOUT
+          value: $(params.wait-timeout)
+        - name: CREATE_MAAS
+          value: $(params.create-maasmodelref)
+        - name: URL_PREF
+          value: $(params.url-preference)
+        - name: P_REPLICAS
+          value: $(params.replicas)
+        - name: P_CPU_REQ
+          value: $(params.cpu-request)
+        - name: P_CPU_LIM
+          value: $(params.cpu-limit)
+        - name: P_MEM_REQ
+          value: $(params.memory-request)
+        - name: P_MEM_LIM
+          value: $(params.memory-limit)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        [ -z "$MODEL_DISPLAY" ] && MODEL_DISPLAY="$MODEL_NAME"
+
+        echo "== 部署目標 =="
+        echo "  model     : $MODEL_NAME"
+        echo "  namespace : $MODEL_NS"
+        echo "  gateway   : $GW_NAME (ns=$GW_NS)"
+        echo "  simulator : $SIM_MODEL ($SIM_IMAGE)"
+        echo "  MaaS 註冊 : $CREATE_MAAS（false = 只建 KServe，供評測/smoke test 直連）"
+
+        # 0) 命名空間必須存在（M1 由 rbac-sandbox.yaml 預建；不在此自動建立，避免 pipeline 濫建 ns）
+        #    ⚠️ 必須區分「真的不存在」與「查詢被拒（forbidden）」：
+        #       namespace 是 cluster-scoped，若 SA 沒有 cluster 級 get 權限，這裡會回 forbidden。
+        #       若把 forbidden 當成「不存在」，就會出現「ns 明明 Active 卻說不存在」的假錯誤
+        #       （2026-11-05 實際踩到，已由 rbac-sandbox.yaml 的 ClusterRole 補權限）。
+        ns_err="$(oc get namespace "$MODEL_NS" -o name 2>&1 >/dev/null || true)"
+        if [ -n "$ns_err" ]; then
+          case "$ns_err" in
+            *NotFound*|*"not found"*)
+              echo "ERROR: namespace $MODEL_NS 不存在 → 請先套用 rbac-sandbox.yaml" >&2
+              exit 1 ;;
+            *forbidden*|*Forbidden*|*"cannot get"*)
+              echo "WARN: 無法查詢 namespace $MODEL_NS（權限不足），略過存在性檢查，直接嘗試套用" >&2
+              echo "  → 若後續 apply 失敗，請確認 rbac-sandbox.yaml 的 ClusterRole pipeline-namespace-reader 已套用" >&2 ;;
+            *)
+              echo "WARN: 查詢 namespace 時出現非預期錯誤，繼續嘗試：$ns_err" >&2 ;;
+          esac
+        else
+          echo "namespace $MODEL_NS 存在（檢查通過）"
+        fi
+
+        # L1-TEST-BEGIN render-llm
+        # 資源規格：空值 = 沿用既有內建值（保持 M1/M2/M3 行為不變）
+        # 為什麼是參數而不是寫死：staging 與沙箱的副本數/資源不同；
+        #   未來 GPU advisor 的 rightsize 建議也是往這幾個參數灌。
+        REPLICAS="${P_REPLICAS:-1}"
+        CPU_REQ="${P_CPU_REQ:-100m}"
+        CPU_LIM="${P_CPU_LIM:-500m}"
+        MEM_REQ="${P_MEM_REQ:-256Mi}"
+        MEM_LIM="${P_MEM_LIM:-512Mi}"
+        echo "  資源     : replicas=$REPLICAS cpu=$CPU_REQ/$CPU_LIM memory=$MEM_REQ/$MEM_LIM"
+
+        # 1) 模型本體（清單與 model-render.sh 的 mr_render_model_simulated 一致）
+        cat <<EOF | oc apply -f -
+        apiVersion: serving.kserve.io/v1alpha1
+        kind: LLMInferenceService
+        metadata:
+          name: ${MODEL_NAME}
+          namespace: ${MODEL_NS}
+          labels:
+            app.kubernetes.io/name: ${MODEL_NAME}
+            governance.modelops/model: ${MODEL_NAME}
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+          annotations:
+            governance.modelops/owner: "pipeline"
+            governance.modelops/mode: simulated
+        spec:
+          model:
+            uri: hf://sshleifer/tiny-gpt2
+            name: ${SIM_MODEL}
+          replicas: ${REPLICAS}
+          router:
+            route: {}
+            gateway:
+              refs:
+                - name: ${GW_NAME}
+                  namespace: ${GW_NS}
+          template:
+            containers:
+              - name: main
+                image: "${SIM_IMAGE}"
+                imagePullPolicy: Always
+                command: ["/app/llm-d-inference-sim"]
+                args:
+                  - --port
+                  - "8000"
+                  - --model
+                  - ${SIM_MODEL}
+                  - --mode
+                  - random
+                  - --ssl-certfile
+                  - /var/run/kserve/tls/tls.crt
+                  - --ssl-keyfile
+                  - /var/run/kserve/tls/tls.key
+                env:
+                  - name: POD_NAME
+                    valueFrom:
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.name
+                  - name: POD_NAMESPACE
+                    valueFrom:
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
+                ports:
+                  - name: https
+                    containerPort: 8000
+                    protocol: TCP
+                livenessProbe:
+                  httpGet:
+                    path: /health
+                    port: https
+                    scheme: HTTPS
+                readinessProbe:
+                  httpGet:
+                    path: /ready
+                    port: https
+                    scheme: HTTPS
+                resources:
+                  requests:
+                    cpu: ${CPU_REQ}
+                    memory: ${MEM_REQ}
+                  limits:
+                    cpu: ${CPU_LIM}
+                    memory: ${MEM_LIM}
+        # L1-TEST-END render-llm
+        EOF
+
+        # 2) MaaS 治理入口（僅 ModelRef；授權/訂閱屬 M3）
+        #    sandbox 只驗模型本身時可設 create-maasmodelref=false：
+        #    這樣就完全不會有 MaaSModelRef，評測/smoke test 只需 KServe 的 workload Service。
+        if [ "$CREATE_MAAS" = "true" ]; then
+        cat <<EOF | oc apply -f -
+        apiVersion: maas.opendatahub.io/v1alpha1
+        kind: MaaSModelRef
+        metadata:
+          name: ${MODEL_NAME}
+          namespace: ${MODEL_NS}
+          labels:
+            app.kubernetes.io/name: ${MODEL_NAME}
+            governance.modelops/model: ${MODEL_NAME}
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+          annotations:
+            governance.modelops/owner: "pipeline"
+            openshift.io/display-name: "${MODEL_DISPLAY}"
+            openshift.io/description: "deployed by pipeline M1 (sandbox)"
+        spec:
+          modelRef:
+            kind: LLMInferenceService
+            name: ${MODEL_NAME}
+        EOF
+        else
+          echo "跳過 MaaSModelRef（create-maasmodelref=false）：$MODEL_NS 只保留 KServe 部署"
+          existing="$(oc get maasmodelref "$MODEL_NAME" -n "$MODEL_NS" -o name 2>/dev/null || true)"
+          if [ -n "$existing" ]; then
+            echo "WARN: 偵測到既有 $existing（先前 run 建立），本次未刪除。" >&2
+            echo "      要讓模型完全退出 MaaS：oc delete $existing -n $MODEL_NS" >&2
+          fi
+        fi
+
+        # 2.5) 沙箱明文橋（url-preference=bridge 才建）
+        #   為什麼需要（2026-11-17 實測）：KServe 的 workload Service **只服務 TLS**，
+        #   憑證由叢集 service-ca 簽發；EvalHub 的 garak provider 只能注入 env（不能掛 CA 檔），
+        #   於是下游 client 驗證必然失敗，表現在「garak 卡住直到 provider 600s 超時」。
+        #   橋只做一件事：對內監聽明文 8080，往上游重新加密（不校驗上游自簽憑證）。
+        #   ⚠️ 這是**沙箱專用測試跳板**；Phase 2 起應改用受信憑證，屆時 url-preference=cluster。
+        BRIDGE="${MODEL_NAME}-http-bridge"
+        BRIDGE_URL=""
+        UPSTREAM="${MODEL_NAME}-kserve-workload-svc.${MODEL_NS}.svc.cluster.local:8000"
+        if [ "$URL_PREF" = "bridge" ]; then
+          echo "建立明文橋：$BRIDGE（ns=$MODEL_NS）→ https://$UPSTREAM"
+          # 先砍 Deployment 再建：ConfigMap 內容變更**不會**觸發 rollout，
+          # 舊 pod 會繼續用舊的 proxy.py（2026-11-17 實測：改了腳本，pod 還是舊行為）。
+          # 橋本來就隨 run 生滅，重建成本約 5 秒，換來「跑的永遠是本次渲染的版本」。
+          oc delete deployment "$BRIDGE" -n "$MODEL_NS" --ignore-not-found >/dev/null 2>&1 || true
+        cat <<EOF | oc apply -f -
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${BRIDGE}
+          namespace: ${MODEL_NS}
+          labels:
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+            governance.modelops/model: ${MODEL_NAME}
+        data:
+          proxy.py: |
+            import os, socket, ssl, threading
+            HOST = os.environ["UP_HOST"]
+            PORT = int(os.environ.get("UP_PORT", "8000"))
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+
+            def pipe(src, dst):
+                try:
+                    while True:
+                        data = src.recv(65536)
+                        if not data:
+                            break
+                        dst.sendall(data)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
+
+            def handle(conn):
+                try:
+                    up = ctx.wrap_socket(socket.create_connection((HOST, PORT), timeout=10),
+                                         server_hostname=HOST)
+                    # 連上就印一行：之後若客戶端卡住，就能分清「上游沒連上」與「連上了但不回」
+                    print("upstream ok %s:%s" % (HOST, PORT), flush=True)
+                except Exception as e:
+                    # 一定要印：否則下游只看到 Empty reply，不知道是上游連不上還是橋壞了
+                    print("upstream error: %s: %s" % (type(e).__name__, e), flush=True)
+                    conn.close()
+                    return
+                threading.Thread(target=pipe, args=(conn, up), daemon=True).start()
+                threading.Thread(target=pipe, args=(up, conn), daemon=True).start()
+
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("0.0.0.0", 8080))
+            srv.listen(64)
+            print("bridge 8080 -> %s:%s" % (HOST, PORT), flush=True)
+            n = 0
+            while True:
+                c, addr = srv.accept()
+                n += 1
+                print("conn %d from %s" % (n, addr[0]), flush=True)
+                threading.Thread(target=handle, args=(c,), daemon=True).start()
+        ---
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: ${BRIDGE}
+          namespace: ${MODEL_NS}
+          labels:
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+            governance.modelops/model: ${MODEL_NAME}
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app: ${BRIDGE}
+          template:
+            metadata:
+              labels:
+                app: ${BRIDGE}
+                governance.modelops/model: ${MODEL_NAME}
+            spec:
+              containers:
+                - name: bridge
+                  image: quay.io/rhtw/tools:1.2.0
+                  command: ["/bin/sh", "-c"]
+                  args:
+                    - |
+                      # 依可用工具降級：python3 → python → socat。三者都缺才失敗，
+                      # 失敗時 deploy-model 會印出 pod 日誌，不會靜默。
+                      if command -v python3 >/dev/null 2>&1; then exec python3 /opt/proxy.py; fi
+                      if command -v python   >/dev/null 2>&1; then exec python   /opt/proxy.py; fi
+                      if command -v socat    >/dev/null 2>&1; then
+                        # \$ 是刻意的：這一行要塞進 pod 的 shell 才展開，
+                        # 不能被渲染這份 YAML 的 shell 先吃掉（2026-11-17 踩到 UP_HOST unbound）
+                        exec socat "TCP-LISTEN:8080,fork,reuseaddr" "OPENSSL:\$UP_HOST:\$UP_PORT,verify=0"
+                      fi
+                      echo "ERROR: 明文橋需要 python3/python/socat 其一（鏡像內都沒有）" >&2
+                      exit 1
+                  env:
+                    - name: UP_HOST
+                      value: ${MODEL_NAME}-kserve-workload-svc.${MODEL_NS}.svc.cluster.local
+                    - name: UP_PORT
+                      value: "8000"
+                  ports:
+                    - containerPort: 8080
+                      name: http
+                  readinessProbe:
+                    tcpSocket:
+                      port: 8080
+                    initialDelaySeconds: 2
+                    periodSeconds: 5
+                  resources:
+                    requests:
+                      cpu: 50m
+                      memory: 64Mi
+                    limits:
+                      cpu: 200m
+                      memory: 128Mi
+                  volumeMounts:
+                    - name: script
+                      mountPath: /opt/proxy.py
+                      subPath: proxy.py
+              volumes:
+                - name: script
+                  configMap:
+                    name: ${BRIDGE}
+        ---
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: ${BRIDGE}
+          namespace: ${MODEL_NS}
+          labels:
+            app.kubernetes.io/managed-by: ai-model-governance-flow
+            governance.modelops/model: ${MODEL_NAME}
+        spec:
+          selector:
+            app: ${BRIDGE}
+          ports:
+            - name: http
+              port: 8080
+              targetPort: 8080
+              appProtocol: http
+        EOF
+          # 等橋可用（最多 120s）。不可用就明確失敗，不要讓下游打到半死的橋。
+          waited=0
+          bridged=0
+          while [ "$waited" -lt 120 ]; do
+            br="$(oc get deployment "$BRIDGE" -n "$MODEL_NS" -o jsonpath='{.status.availableReplicas}' 2>/dev/null || true)"
+            if [ "${br:-0}" -ge 1 ]; then bridged=1; break; fi
+            sleep 5
+            waited=$((waited + 5))
+          done
+          if [ "$bridged" -ne 1 ]; then
+            echo "ERROR: 明文橋未在 120s 內可用（檢查 python3 是否存在於 quay.io/rhtw/tools:1.2.0）" >&2
+            oc get pods -n "$MODEL_NS" -l "app=$BRIDGE" >&2 || true
+            oc logs -n "$MODEL_NS" -l "app=$BRIDGE" --tail=20 >&2 || true
+            exit 1
+          fi
+          BRIDGE_URL="http://${BRIDGE}.${MODEL_NS}.svc.cluster.local:8080"
+          echo "明文橋就緒：$BRIDGE_URL（→ https://$UPSTREAM）"
+        fi
+
+        # 3) 等待就緒（LLMInferenceService 的 Ready condition）
+        echo ""
+        echo "等待 LLMInferenceService/$MODEL_NAME Ready（上限 ${WAIT_TIMEOUT}s）…"
+        elapsed=0
+        while [ "$elapsed" -lt "$WAIT_TIMEOUT" ]; do
+          st="$(oc get llminferenceservice "$MODEL_NAME" -n "$MODEL_NS" \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+          if [ "$st" = "True" ]; then
+            echo "LLMInferenceService Ready=True（等待 ${elapsed}s）"
+            break
+          fi
+          sleep 10
+          elapsed=$((elapsed + 10))
+          [ $((elapsed % 30)) -eq 0 ] && echo "  …已等待 ${elapsed}s／${WAIT_TIMEOUT}s（Ready=${st:-未知}）"
+        done
+
+        if [ "${st:-}" != "True" ]; then
+          echo "ERROR: LLMInferenceService/$MODEL_NAME 未在 ${WAIT_TIMEOUT}s 內 Ready" >&2
+          echo "-- status.conditions --" >&2
+          oc get llminferenceservice "$MODEL_NAME" -n "$MODEL_NS" \
+            -o jsonpath='{range .status.conditions[*]}  {.type}={.status} reason={.reason} msg={.message}{"\n"}{end}' >&2 || true
+          echo "-- pods --" >&2
+          oc get pods -n "$MODEL_NS" >&2 || true
+          # 排不到資源時，conditions 只會說 Ready=False；真正原因在 Pod 的 FailedScheduling 事件
+          # （例如 `0/6 nodes are available: 6 Insufficient nvidia.com/gpu`）。
+          # 把它翻譯成治理語義「需求 > 供給」，否則看到的是 k8s 的排程訊息，不像治理判定。
+          sched="$(oc get events -n "$MODEL_NS" --field-selector reason=FailedScheduling \
+                    -o jsonpath='{range .items[*]}{.involvedObject.name}{" | "}{.message}{"\n"}{end}' 2>/dev/null \
+                    | grep -E "${MODEL_NAME}([.-]|$)" | head -3 || true)"
+          if [ -n "$sched" ]; then
+            echo "-- 排程失敗（FailedScheduling）--" >&2
+            printf '%s\n' "$sched" | sed 's/^/  /' >&2
+            case "$sched" in
+              *nvidia.com/gpu*|*Insufficient*|*insufficient*)
+                echo "  → 判定：資源不足（需求 > 供給），不是部署設定錯誤。" >&2
+                echo "     先核對模型宣告的 gpu-profile 與叢集可用量：" >&2
+                echo "       oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{\" \"}{.status.allocatable.nvidia\\\\.com/gpu}{\"\\n\"}{end}'" >&2
+                echo "     或先用 simulated 模式驗鏈路；GPU advisor（Phase 2 `admit` 模式）會把這一步前移到部署前。" >&2 ;;
+            esac
+          fi
+          exit 1
+        fi
+
+        # 4) 輸出結果
+        # L1-TEST-BEGIN url-select
+        #    兩個位址都**一定要算**（舊版只在 status.url 為空時才算 cluster-local，
+        #    於是沙箱一有對外位址就永遠拿到 MaaS 網關路徑 → GATE2 打過去穩定 503）。
+        #    由 url-preference 決定下游拿哪個：沙箱預設 cluster，MaaS 對外服務才用 external。
+        url="$(oc get llminferenceservice "$MODEL_NAME" -n "$MODEL_NS" -o jsonpath='{.status.url}' 2>/dev/null || true)"
+        local_url=""
+        svc_line="$(oc get svc -n "$MODEL_NS" \
+                      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.ports[0].port}{" "}{.spec.ports[0].appProtocol}{"\n"}{end}' 2>/dev/null \
+                    | grep -E "^${MODEL_NAME}([.-]|$)" | grep -E 'workload-svc|predictor' | head -1 || true)"
+        if [ -n "$svc_line" ]; then
+          svc_name="$(printf '%s' "$svc_line" | awk '{print $1}')"
+          svc_port="$(printf '%s' "$svc_line" | awk '{print $2}')"
+          svc_proto="$(printf '%s' "$svc_line" | awk '{print $3}')"
+          svc_scheme="http"
+          case "$svc_proto" in *https*) svc_scheme="https" ;; esac
+          local_url="${svc_scheme}://${svc_name}.${MODEL_NS}.svc.cluster.local:${svc_port}"
+        fi
+
+        case "${URL_PREF:-cluster}" in
+          external) out_url="${url:-$local_url}" ;;
+          bridge)   out_url="${BRIDGE_URL:-$local_url}" ;;   # 沙箱明文橋（見 2.5）
+          *)        out_url="${local_url:-$url}" ;;          # cluster（預設）與未知值
+        esac
+        [ -z "$out_url" ] && out_url="(尚無可用位址；等待 route 或 Service)"
+
+        echo ""
+        echo "模型已就緒：$MODEL_NAME"
+        echo "  對外 url        = ${url:-（尚未回填）}"
+        echo "  叢集內 url      = ${local_url:-（找不到 workload Service）}"
+        echo "  MaaS 註冊       = $CREATE_MAAS"
+        echo "  下游拿哪個      = ${URL_PREF:-cluster}（url-preference）→ $out_url"
+        if [ "${URL_PREF:-cluster}" != "external" ] && [ -n "$url" ] && [ -z "$local_url" ]; then
+          echo "WARN: 找不到 workload Service，只能退回對外位址；沙箱評測可能打到不可用的 MaaS 路徑" >&2
+        fi
+        printf 'deployed' > "$(results.deployed.path)"
+        printf '%s' "$out_url"     > "$(results.model-url.path)"
+        printf '%s' "${url:-}"     > "$(results.model-url-external.path)"
+        printf '%s' "${local_url:-}" > "$(results.model-url-cluster.path)"
+        # L1-TEST-END url-select

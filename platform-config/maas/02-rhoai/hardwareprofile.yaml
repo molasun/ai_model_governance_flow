@@ -1,0 +1,32 @@
+# HardwareProfile gpu —— 本專案新建（非 operator 內建），供 Dashboard / KServe 部署時
+# 以結構化方式申請 CPU / Memory / GPU 資源。
+#
+# 治理說明：RHOAI 不會自動建立名為 gpu 的 HardwareProfile，此為本流程新建資源 →
+#           加 managed-by label，cleanup maas 可安全刪除。
+apiVersion: infrastructure.opendatahub.io/v1
+kind: HardwareProfile
+metadata:
+  name: gpu
+  namespace: redhat-ods-applications
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+  annotations:
+    opendatahub.io/display-name: gpu
+spec:
+  identifiers:
+    - defaultCount: 2
+      displayName: CPU
+      identifier: cpu
+      minCount: 1
+      resourceType: CPU
+    - defaultCount: 4Gi
+      displayName: Memory
+      identifier: memory
+      minCount: 2Gi
+      resourceType: Memory
+    - defaultCount: 1
+      displayName: GPU
+      identifier: nvidia.com/gpu
+      maxCount: 1
+      minCount: 1
+      resourceType: Accelerator

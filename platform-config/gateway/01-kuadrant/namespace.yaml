@@ -1,0 +1,8 @@
+# kuadrant-system namespace —— 由 install_gateway.sh 建立；管理 label 供 cleanup.sh 驗證歸屬
+# 注意：cleanup 刪除此 namespace 會連帶清除其中 operator 部署的元件（Kuadrant 栈整體拆除的預期行為）
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kuadrant-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow

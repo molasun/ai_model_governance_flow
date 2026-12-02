@@ -1,0 +1,125 @@
+# check-evalhub-token —— GATE2 的前置檢查：EvalHub token 還有效嗎？
+#
+# 為什麼要它（2026-11-17 實測，同一個坑踩了三次）：
+#   `evalhub-token` 放的是**使用者 OAuth token**（約 24h 過期），而它只在
+#   `security-scan` 提交 job 的那一刻才會被使用。跨日第一次跑時，前面已經白做了
+#   GATE1(40s) + deploy(90s) + 建橋(10s)，才在提交時拿到 401 ——
+#   而且此時沙箱已經有模型和橋，只能靠 finally 兜底去收。
+#
+#   這支 Task 把「token 是否有效」提前到流程最前面：一個 GET 就知道，
+#   失效時 5 秒失敗、不建任何資源，錯誤訊息直接附上重建命令。
+#
+# 它不做什麼：
+#   - 不驗 token 的權限範圍（能列 job 不等於能提交 job），所以失敗告一段落仍以
+#     security-scan 的提交結果為準；這裡只是「早失敗、少留垃圾」。
+#   - 不自動刷新 token（需要使用者身分，見 README 的說明）。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: check-evalhub-token
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 用一個唯讀 GET 檢查 EvalHub token 是否仍有效，失效則早失敗
+  params:
+    - name: evalhub-url
+      type: string
+      description: EvalHub base URL（空 = 沒有 GATE2，直接跳過）
+    - name: evalhub-token-secret
+      type: string
+      default: ""
+      description: namespace/secret-name（key=token）
+    - name: tenant-ns
+      type: string
+      default: evalhub
+    - name: insecure-tls
+      type: string
+      default: "true"
+    - name: required
+      type: string
+      default: "true"
+      description: >-
+        true = token 失效（401/403）或取不到 secret 就讓 run 失敗（預設，早失敗才省事）。
+        false = 只記錄 WARN，讓 security-scan 自己去撞（除錯時用）。
+  results:
+    - name: token-status
+      description: valid / invalid / missing / unknown / skipped
+  steps:
+    - name: check
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        EVALHUB="$(params.evalhub-url)"
+        TOKEN_SECRET="$(params.evalhub-token-secret)"
+        TENANT="$(params.tenant-ns)"
+        INSECURE="$(params.insecure-tls)"
+        REQUIRED="$(params.required)"
+        # 這支 Task 刻意不宣告 workspace（只做一個唯讀檢查，不該為它多掛一張 PVC）
+        ART="/tmp"
+
+        emit() {  # emit <status> <exit-code> <message...>
+          local st="$1" code="$2"; shift 2
+          printf '%s' "$st" > "$(results.token-status.path)"
+          if [ "$code" -ne 0 ]; then
+            echo "ERROR: $*" >&2
+            if [ "$REQUIRED" != "true" ]; then
+              echo "WARN: token 檢查失敗但 required=false → 繼續（security-scan 會再撞一次）" >&2
+              return 0
+            fi
+            return "$code"
+          fi
+          echo "OK: $*"
+          return 0
+        }
+
+        REBUILD='重建：oc create secret generic evalhub-token -n modelops-pipelines --from-literal=token="$(oc whoami -t)" --dry-run=client -o yaml | oc apply -f -'
+
+        if [ -z "$EVALHUB" ]; then
+          echo "SKIP: evalhub-url 未設定（沒有 GATE2）"
+          printf 'skipped' > "$(results.token-status.path)"
+          exit 0
+        fi
+        case "$EVALHUB" in
+          http://*|https://*) BASE="${EVALHUB%/}/api/v1/evaluations" ;;
+          *) BASE="https://${EVALHUB%/}/api/v1/evaluations" ;;
+        esac
+
+        TOKEN=""
+        if [ -n "$TOKEN_SECRET" ]; then
+          tns="${TOKEN_SECRET%%/*}"; tname="${TOKEN_SECRET##*/}"
+          gerr="$ART/token-get.err"; : > "$gerr"
+          TOKEN="$(oc get secret "$tname" -n "$tns" -o jsonpath='{.data.token}' 2>"$gerr" | base64 -d || true)"
+          if [ -z "$TOKEN" ]; then
+            # ⚠️ 不能把 oc 的 stderr 丟掉：RBAC 的 resourceNames 限縮下，「讀不到」與「不存在」
+            #    的訊息完全不同，但兩者都會讓 token 為空。2026-11-06 與 2026-11-17 都因此
+            #    把「forbidden」誤報成「Secret 不存在」，多查一輪。
+            gmsg="$(head -c 200 "$gerr" 2>/dev/null | tr '\n' ' ')"
+            case "$gmsg" in
+              *orbidden*)
+                emit missing 1 "讀不到 Secret $TOKEN_SECRET（RBAC forbidden：該 secret 名不在 Role 的 resourceNames 內）→ 改用 evalhub-token，或把名字加進 RBAC";;
+              *NotFound*|*not\ found*)
+                emit missing 1 "Secret $TOKEN_SECRET 不存在 → $REBUILD";;
+              *)
+                emit missing 1 "取不到 token（Secret $TOKEN_SECRET，key=token）${gmsg:+；$gmsg} → $REBUILD";;
+            esac
+            exit $?
+          fi
+        else
+          TOKEN="$(oc whoami -t 2>/dev/null || true)"
+          [ -z "$TOKEN" ] && { emit missing 1 "沒有 token（未設 evalhub-token-secret，也取不到 SA token）"; exit $?; }
+        fi
+
+        OPTS=(-sS -m 20)
+        [ "$INSECURE" = "true" ] && OPTS+=(-k)
+        CODE="$(curl "${OPTS[@]}" -o "$ART/token-check.json" -w '%{http_code}' \
+                  "$BASE/jobs?limit=1" -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $TENANT" 2>/dev/null)" || CODE="000"
+
+        echo "  檢查     : GET $BASE/jobs?limit=1 → HTTP $CODE"
+        case "$CODE" in
+          2*) emit valid 0 "token 可用（EvalHub HTTP $CODE）" ;;
+          401|403) emit invalid 1 "EvalHub 拒絕（HTTP $CODE）：token 過期或無效 → $REBUILD" ;;
+          000) emit unknown 0 "連不到 EvalHub（HTTP 000，$(head -c 120 "$ART/token-check.json" 2>/dev/null | tr '\n' ' ')）→ 交由 security-scan 判斷" ;;
+          *) emit unknown 0 "EvalHub 回非預期狀態 HTTP $CODE → 交由 security-scan 判斷" ;;
+        esac

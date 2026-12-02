@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段：MaaS PostgreSQL（MaaS API 的 API Key 生命週期後端）
+#
+# ⚠️ 正式部署請用 scripts/install_maas.sh，它會依賴順序執行：
+#     Namespace → Secrets → PVC → Service → Deployment → 等 Pod ready
+#
+# 注意：三個 Secret 未列於此，因為它們的帳密需由使用者輸入後渲染：
+#     secret-postgres-creds.yaml.tmpl        （postgres-creds）
+#     secret-maas-db-config-ods.yaml.tmpl    （maas-db-config @ redhat-ods-applications）
+#     secret-maas-db-config-gateway.yaml.tmpl（maas-db-config @ redhat-ai-gateway-infra）
+#   由 install_maas.sh 以 sed 渲染後套用。
+#
+# 歸屬治理（與 cleanup 體系的關係）：
+#   本目錄所有資源（Namespace / PVC / Service / Deployment / 3 個 Secret）皆為
+#   「本流程新建」→ 一律帶 app.kubernetes.io/managed-by: ai-model-governance-flow，
+#   cleanup.sh 的 maas 模組據此刪除。
+#   ⚠️ 刪除順序：cleanup 會先還原 DSC 的 aigateway.modelsAsAService=Removed（讓 operator
+#      回收 redhat-ai-gateway-infra 內的 maas-api），才刪除 Namespace。
+resources:
+  - namespace.yaml
+  - pvc-postgres.yaml
+  - service-postgres.yaml
+  - deployment-postgres.yaml

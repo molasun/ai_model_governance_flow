@@ -1,0 +1,27 @@
+# Limitador CR 的 patch（**刻意不放進 kustomization.yaml**）
+#
+# 原因：Limitador CR 由 Kuadrant operator 建立與維護，`oc apply` 一份完整定義會把
+#       operator 填入的其他欄位一併覆蓋；用 merge patch 只加我們要的欄位。
+#
+# 套用：
+#   oc patch limitador limitador -n kuadrant-system --type=merge \
+#     --patch-file platform-config/observability/03-limitador-redis/limitador-patch.yaml
+#
+# 還原（回到記憶體計數）：
+#   oc patch limitador limitador -n kuadrant-system --type=json \
+#     -p '[{"op":"remove","path":"/spec/storage"}]'
+#
+# ⚠️ patch 後 Limitador 會滾動重啟；重啟期間限流計數歸零（時間窗重新計算）。
+apiVersion: limitador.kuadrant.io/v1alpha1
+kind: Limitador
+metadata:
+  name: limitador
+  namespace: kuadrant-system
+  annotations:
+    # 修改類資源用 annotation（不是 managed-by label）→ 未來 cleanup 只還原欄位，不刪 CR
+    governance.modelops/modified-by: ai-model-governance-flow
+spec:
+  storage:
+    redis:
+      configSecretRef:
+        name: redis-config

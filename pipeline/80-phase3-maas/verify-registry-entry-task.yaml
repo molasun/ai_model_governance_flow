@@ -1,0 +1,160 @@
+# verify-registry-entry —— Phase 3 的第一關：只發佈「已登記」的模型版本
+#
+# 分工（2026-11-23 定案）：
+#   Phase 2 = 把批准的模型**部署**成功，並**登記**到 Model Registry（`register-model`）。
+#   Phase 3 = 把**已登記**的那個版本**發佈**到 MaaS。
+#   所以 Phase 3 的起點不是「模型跑起來了」，而是「Registry 裡有這一筆」——
+#   沒有登記就對外發佈，等於對外開了一個沒有身份、沒有審計來源的端點。
+#
+# 為什麼用 Registry 當權威，而不是 Phase 2 的 run-id：
+#   Registry 是「對外可引用的身分」（model + version），run-id 是「一次執行」。
+#   對外要引用的是前者；run-id 只是追溯用的線索。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-registry-entry
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 確認 Model Registry 存在指定的模型（與版本），否則不允許發佈到 MaaS
+  workspaces:
+    - name: artifacts
+      description: 寫 registry-check.json
+  params:
+    - name: model-name
+      type: string
+    - name: model-version
+      type: string
+      default: ""
+      description: 空 = 只驗模型存在（不驗特定版本）
+    - name: registry-url
+      type: string
+      default: https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io
+      description: 必須走 Route（直連 ClusterIP 會被 NetworkPolicy 丟包）
+    - name: registry-token-secret
+      type: string
+      default: modelops-pipelines/evalhub-token
+      description: namespace/secret-name（key=token）；空 = 匿名
+    - name: insecure-tls
+      type: string
+      default: "true"
+    - name: required
+      type: string
+      default: "true"
+      description: true = 查不到就失敗（正式環境）；false = 記 skipped 繼續
+  results:
+    - name: found
+      description: true / false
+    - name: model-id
+      description: Registry 的 registeredModel id
+    - name: version-id
+      description: 指定版本存在時的 id（未指定版本為空）
+    - name: reason
+      description: 未通過時的原因
+  steps:
+    - name: check
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL
+          value: $(params.model-name)
+        - name: P_VERSION
+          value: $(params.model-version)
+        - name: P_REG_URL
+          value: $(params.registry-url)
+        - name: P_SECRET
+          value: $(params.registry-token-secret)
+        - name: P_INSECURE
+          value: $(params.insecure-tls)
+        - name: P_REQUIRED
+          value: $(params.required)
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        mkdir -p "$ART"
+        MODEL="$P_MODEL"; VERSION="$P_VERSION"
+        API="${P_REG_URL%/}/api/model_registry/v1alpha3"
+        REQUIRED="$P_REQUIRED"
+
+        json_get() { printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 \
+                       | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'; }
+        # ⚠️ 這個 Registry 的 name 過濾不可靠（會回其他模型），必須挑「同名那一筆」的 id
+        pick_id_by_name() {
+          printf '%s' "$1" | sed 's/}[[:space:]]*,[[:space:]]*{/}\n{/g' \
+            | grep -E "\"name\"[[:space:]]*:[[:space:]]*\"$2\"" | head -1 \
+            | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+        }
+
+        emit() {  # emit <found> <model-id> <version-id> <reason> <exit>
+          local f="${1:-false}" mid="${2:-}" vid="${3:-}" r="${4:-}" rc="${5:-1}"
+          printf '%s' "$f" > "$(results.found.path)"
+          printf '%s' "$mid" > "$(results.model-id.path)"
+          printf '%s' "$vid" > "$(results.version-id.path)"
+          printf '%s' "$r" > "$(results.reason.path)"
+          if [ "$rc" -eq 0 ]; then echo "$r"; else echo "ERROR: $r" >&2; fi
+          return "$rc"
+        }
+
+        write_record() {  # write_record <found> <model-id> <version-id> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.registry-check/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"version\": \"$VERSION\","
+            echo "  \"registry\": \"${P_REG_URL%/}\","
+            echo "  \"found\": ${1:-false},"
+            echo "  \"registered_model_id\": \"${2:-}\","
+            echo "  \"model_version_id\": \"${3:-}\","
+            echo "  \"reason\": \"${4:-}\","
+            echo "  \"checked_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/registry-check.json"
+        }
+
+        skip_or_fail() {
+          local why="$1"
+          write_record false "" "" "$why"
+          if [ "$REQUIRED" = "true" ]; then emit false "" "" "$why" 1; return $?; fi
+          emit false "" "" "WARN: $why（required=false → 繼續）" 0; return 0
+        }
+
+        echo "== 註冊校驗：$MODEL${VERSION:+ / $VERSION} =="
+
+        auth=()
+        if [ -n "$P_SECRET" ]; then
+          tns="${P_SECRET%%/*}"; tname="${P_SECRET##*/}"
+          tok="$(oc get secret "$tname" -n "$tns" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d || true)"
+          [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
+        fi
+        OPTS=(-sS -m 20); [ "$P_INSECURE" = "true" ] && OPTS+=(-k)
+
+        code="$(curl "${OPTS[@]}" -o "$ART/reg-model.json" -w '%{http_code}' \
+                  "$API/registered_models?name=$MODEL" "${auth[@]}" 2>"$ART/reg.err")" || code="000"
+        case "$code" in
+          200) : ;;
+          401|403) skip_or_fail "Registry 拒絕（HTTP $code）→ token 過期或無權限"; exit $? ;;
+          000)     skip_or_fail "連不上 Registry（HTTP 000）：$(head -c 160 "$ART/reg.err" 2>/dev/null | tr '\n' ' ')"; exit $? ;;
+          *)       skip_or_fail "查詢 registered_models 失敗（HTTP $code）：$(head -c 160 "$ART/reg-model.json" 2>/dev/null | tr '\n' ' ')"; exit $? ;;
+        esac
+
+        MID="$(pick_id_by_name "$(cat "$ART/reg-model.json")" "$MODEL")"
+        if [ -z "$MID" ]; then
+          skip_or_fail "Registry 沒有 $MODEL → 先讓 Phase 2 的 register-model 完成登記"; exit $?
+        fi
+        echo "  registered_model : $MID"
+
+        VID=""
+        if [ -n "$VERSION" ]; then
+          code="$(curl "${OPTS[@]}" -o "$ART/reg-ver.json" -w '%{http_code}' \
+                    "$API/model_versions?registeredModelId=$MID&name=$VERSION" "${auth[@]}" 2>"$ART/reg.err")" || code="000"
+          [ "$code" = "200" ] || { skip_or_fail "查詢 model_versions 失敗（HTTP $code）"; exit $?; }
+          VID="$(pick_id_by_name "$(cat "$ART/reg-ver.json")" "$VERSION")"
+          if [ -z "$VID" ]; then
+            skip_or_fail "Registry 有 $MODEL 但沒有版本 $VERSION → 版本對不上就不該發佈"; exit $?
+          fi
+          echo "  model_version    : $VID（$VERSION）"
+        fi
+
+        write_record true "$MID" "$VID" "ok"
+        emit true "$MID" "$VID" "OK: Registry 有 $MODEL${VERSION:+ / $VERSION}（model=$MID${VID:+, version=$VID}）" 0

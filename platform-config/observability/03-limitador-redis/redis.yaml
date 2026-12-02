@@ -1,0 +1,61 @@
+# Redis —— Limitador 的共享計數後端
+#
+# 為什麼需要：Limitador 預設用**記憶體**計數，每個 replica 各自計數且 Pod 重啟即歸零。
+# 多副本或需要「重啟後仍保留限額狀態」時，把計數放到 Redis。
+#
+# ⚠️ 這裡刻意關閉 RDB/AOF（--save "" --appendonly no）：
+#    限流計數是「按時間窗的暫態資料」，重啟歸零可接受；持久化只會增加 I/O 與還原時間。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: redis-limitador
+  labels:
+    app: redis
+    app.kubernetes.io/part-of: maas-observability
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+        app.kubernetes.io/part-of: maas-observability
+    spec:
+      containers:
+        - name: redis
+          # registry.redhat.io 映像需要叢集的 pull secret（global-pull-secret 預設已具備）
+          image: registry.redhat.io/rhel9/redis-7
+          args:
+            - /usr/bin/run-redis
+            - --save ""
+            - --appendonly no
+          ports:
+            - containerPort: 6379
+          resources:
+            requests:
+              memory: 128Mi
+              cpu: 100m
+            limits:
+              memory: 256Mi
+              cpu: 200m
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  namespace: redis-limitador
+  labels:
+    app: redis
+    app.kubernetes.io/part-of: maas-observability
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  selector:
+    app: redis
+  ports:
+    - protocol: TCP
+      port: 6379
+      targetPort: 6379

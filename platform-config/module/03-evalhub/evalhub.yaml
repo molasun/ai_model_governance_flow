@@ -1,0 +1,35 @@
+# EvalHub 實例
+#
+# 與原測試清單的差異：
+#   - PostgreSQL 不再用 bitnami helm chart，改用本專案統一的 PG 清單（不必引入 helm）
+#   - db-url 由腳本以同一個密碼變數渲染（原清單 P@ssw0rd vs password 不一致）
+#   - 補 managed-by 標籤，供 cleanup.sh 判定
+#
+# 注意：providers / collections 需與叢集上 EvalHub operator 支援的清單一致。
+#       若 CR 被拒絕（invalid value 或 unknown provider），先在此檔移除不支援的項目再重跑腳本；
+#       可用 `oc get evalhub evalhub -n evalhub -o yaml` 觀察 accepted 的項目。
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: EvalHub
+metadata:
+  name: evalhub
+  namespace: evalhub
+  labels:
+    app.kubernetes.io/name: evalhub
+    app.kubernetes.io/part-of: ai-model-governance-flow
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  replicas: 1
+  database:
+    type: postgresql
+    secret: evalhub-db-credentials
+  providers:
+    - lm-evaluation-harness
+    - garak
+    - garak-kfp
+    - guidellm
+    - lighteval
+    - ibm-clear
+  collections:
+    - leaderboard-v2
+    - safety-and-fairness-v1
+    - toxicity-and-ethical-principles

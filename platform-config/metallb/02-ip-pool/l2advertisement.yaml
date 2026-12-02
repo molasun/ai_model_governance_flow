@@ -1,0 +1,13 @@
+# L2Advertisement —— 讓 MetalLB 以 L2 模式宣告 maas-pool 的 IP
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識「本專案建立的資源」
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: maas-advertisement
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  ipAddressPools:
+    - maas-pool

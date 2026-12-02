@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 02：RHOAI 3.5 配置（MaaS 所需的組件開關 / Dashboard 開關 / 硬體設定檔）
+#
+# 套用順序（resources 列表順序即 apply 順序）：
+#   DSCInitialization → DataScienceCluster → OdhDashboardConfig → HardwareProfile
+#
+# ⚠️ 正式部署請用 scripts/install_maas.sh（Step 5 逐檔套用本目錄，Step 6 等待
+#    aigateway/modelsAsAService 註冊 MaaS CRD + DSC Ready）。
+#    腳本刻意「不用 apply -k」：本目錄的 OdhDashboardConfig 可能因 dashboard 元件未就緒
+#    或 API 版本變更而無法解析，apply -k 會讓整批（含 DSC）一起失敗。
+#
+# 歸屬治理（與 cleanup 體系的關係）：
+#   dscinitialization.yaml
+#     → operator 建立的叢集核心配置，本流程僅「配置覆蓋」；不加 managed-by label、
+#       亦不加 modified-by annotation → cleanup 完全不動（原值未記錄，且與 MaaS 拆除無關）
+#   datasciencecluster.yaml / odh-dashboard-config.yaml
+#     → 同樣是「配置覆蓋」（不刪除），但改標 governance.modelops/modified-by annotation：
+#       cleanup maas 據此還原「與 MaaS 直接相關的開關」
+#       （DSC aigateway.modelsAsAService → Removed；Dashboard modelAsService/externalModels → false）
+#   hardwareprofile.yaml
+#     → 本流程新建 → 帶 managed-by label，cleanup maas 可刪
+resources:
+  - dscinitialization.yaml
+  - datasciencecluster.yaml
+  - odh-dashboard-config.yaml
+  - hardwareprofile.yaml

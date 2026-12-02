@@ -1,0 +1,22 @@
+# Authorino Service 的 merge-patch 片段（非完整資源，不可用 oc apply 套用）
+#
+# 用途：在既有 Service（operator 建立）上加註解，觸發 OpenShift service-ca
+#       自動簽發憑證 → 生成 Secret: authorino-server-cert
+#
+# 套用方式（install_gateway.sh 執行）：
+#   oc patch svc authorino-authorino-authorization -n kuadrant-system \
+#     --type=merge --patch-file <本檔案>
+#
+# 為何不用 oc apply 完整 Service：
+#   Service 是 operator 管理的既有資源，apply 完整定義會覆蓋其
+#   spec.ports / spec.selector（operator 升級變更時尤其危險）；
+#   僅 patch 註解可確保只動我們要動的欄位。
+#
+# 歸屬標記（governance.modelops/modified-by）：
+#   - 這是對「既有資源」的修改，不能用 managed-by label（cleanup 會誤刪整個資源）
+#   - cleanup 據此還原（移除兩個 annotation）；
+#     判斷採「annotation 優先 + 註解值 == authorino-server-cert 特徵兜底」雙保險
+metadata:
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: authorino-server-cert
+    governance.modelops/modified-by: ai-model-governance-flow

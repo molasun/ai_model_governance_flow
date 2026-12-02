@@ -1,0 +1,37 @@
+# 完整 Phase 1 的權限補充
+#
+# 這條 Pipeline 只多了「上傳審計包」這個動作，需要讀 MinIO 憑證；
+# 其餘權限沿用既有檔案，請一併套用（見 README 的「套用」章節）：
+#   pipeline/10-phase1-sandbox/rbac-sandbox.yaml   → ai-sandbox 部署權
+#   pipeline/20-phase1-scan/rbac-scan.yaml         → minio-dev 讀 minio-info（compliance-scan 用）
+#   pipeline/30-phase2-approval/rbac-approval.yaml → 審批 ConfigMap 讀寫，及 approval-api-token
+#
+# 這裡再給一次「minio-dev 讀 minio-info」是為了讓本目錄可獨立套用（名稱不同，不會與 20 衝突）。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-s3-bundle-reader
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["minio-info"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-s3-bundle-reader
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-s3-bundle-reader
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

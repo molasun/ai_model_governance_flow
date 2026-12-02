@@ -1,0 +1,13 @@
+# 治理設定：外部模型 Llama 3.2 FP8（平台維護）
+#
+# 對應模型：models/external/llama32.yaml
+#
+# 注意：外部模型的推理成本由上游叢集承擔，建議先用 free tier 觀察實際用量，
+#       確認 token 消耗曲線後再調升；本檔的 window 走 MaaS 的限流時間窗（Limitador）。
+
+policy:
+  model: llama32-fp8
+  tier: free
+  groups:
+    - system:authenticated
+  users: []

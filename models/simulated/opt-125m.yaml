@@ -1,0 +1,27 @@
+# 模式 1：CPU 模擬器（llm-d-inference-sim，random 回應）
+#
+# 用途：在沒有 GPU 的環境驗證「整條 MaaS 鏈路」——
+#   Gateway → 訂閱/授權 → LLMInferenceService → OTel → Loki（usage logging）
+# 成本：cpu 100m / memory 256Mi，不佔 GPU。
+# 代價：回應是隨機 token，不可用於品質評估。
+#
+# 配額與授權不在本檔（屬平台治理）：見 models/policies/opt-125m-sim.yaml
+#
+# 對應渲染結果（name=opt-125m-sim）：
+#   LLMInferenceService  llm/opt-125m-sim
+#   MaaSModelRef         llm/opt-125m-sim
+#   MaaSAuthPolicy       models-as-a-service/opt-125m-sim-access
+#   MaaSSubscription     models-as-a-service/opt-125m-sim-<tier>
+
+model:
+  name: opt-125m-sim
+  displayName: "Facebook OPT 125M (Simulated)"
+  description: "CPU-only simulator for testing MaaS without a real LLM"
+  owner: platform-team
+  mode: simulated
+
+  simulated:
+    modelName: facebook/opt-125m
+
+  exposure:
+    namespace: llm

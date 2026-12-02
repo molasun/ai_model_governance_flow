@@ -1,0 +1,410 @@
+# wait-approval —— M3／#8：人工門禁（Human-in-the-loop Gate）
+#
+# 對應原版 ModelOps（jhurlocker/ModelOps）Phase 2 的 wait-for-approval。
+# 原版做法：Task 內的 Python 腳本先 POST 部署方案到 Model Intake UI（Flask + SQLite），
+#   再每 15s 輪詢 GET /api/plans/{plan_id}，直到 status=approved/rejected 或 3600s 逾時。
+#   狀態的唯一真源在 UI 的資料庫，Tekton 端只是無狀態的輪詢客戶端。
+#
+# 本實作保留同一形態，但提供「兩種審批後端」，用參數切換：
+#
+#   ① ConfigMap 模式（approval-api-url 為空；預設）
+#      審批者在叢集內寫 ConfigMap，Pipeline 輪詢 K8s API。
+#      零額外服務，適合 UI 尚未就緒、或純 K8s 環境。
+#
+#   ② 外部審批 API 模式（approval-api-url 非空）
+#      與原版同構：POST /api/plans 提交 → 輪詢 GET /api/plans/{plan_id}。
+#      可接原版 Model Intake UI，或任何實作同一契約的審批服務。
+#
+# 與原版刻意不同的四點（都是原版實測到的坑）：
+#   1. **fail-closed**：原版 approval-api-url 為空時會 auto-approve（門禁失效）；
+#      本實作空值一律走 ConfigMap 模式，絕不自動放行。
+#   2. **plan-id 一致性**：原版 Task 預設 $(context.taskRun.name)，與 gpu-advisor 的 plan 鍵不一致；
+#      本實作把 plan-id 拉成顯式參數，由 Pipeline 傳入（建議 $(context.pipelineRun.name)）。
+#   3. **API 連續失敗 fail-fast**：原版會把錯誤吞掉、白等 1 小時；本實作連續 N 次失敗即失敗。
+#   4. **批准必須留名**：approved 但沒有 approver/decided_by → 視為無效審批（invalid）。
+#   5. **審批單綁定 run**：ConfigMap 必須帶 `plan-id`（= 本 PipelineRun 名），
+#      否則當作「還沒人審批」。原因是 ConfigMap 會跨 run 殘留——上一條 run 留下的
+#      decision=approved 若不綁定，下一條 run 就會不經人工直接通過（實測 2026-11-06 發現）。
+#
+# ⚠️ auto-approve 只給自動化自測用；正式路徑必須保持預設 false。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: wait-approval
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 人工門禁 — ConfigMap 或外部審批 API 兩種後端，阻塞等待批准/拒絕，踰時即拒絕
+  workspaces:
+    - name: artifacts
+      description: 審批記錄輸出（approval-record.txt，供後續上傳 S3）
+  params:
+    - name: model-name
+      type: string
+      description: 被審批的模型名稱（寫入記錄與 API payload）
+    # ── 審批證據（GATE1 結果）────────────────────────────────────────
+    # 只做「帶證據給人看」，不參與判定：決策仍然是 approved / rejected / timeout。
+    # 空值允許（例如單獨跑本 Task、或上游沒有掃描階段時）。
+    - name: evidence-gate-result
+      type: string
+      default: ""
+      description: GATE1 判定（passed / failed）
+    - name: evidence-report-uri
+      type: string
+      default: ""
+      description: 掃描報告在 S3 的位置（s3://…）
+    - name: evidence-critical
+      type: string
+      default: ""
+      description: 可修補 CRITICAL 數量
+    - name: evidence-high
+      type: string
+      default: ""
+      description: 可修補 HIGH 數量
+    - name: evidence-waiver
+      type: string
+      default: ""
+      description: 本次生效的例外單號（none = 無）
+    # ── 後端選擇 ────────────────────────────────────────────────────
+    - name: approval-api-url
+      type: string
+      default: ""
+      description: 外部審批 API base URL（如 http://mock-approval-api.modelops-pipelines.svc.cluster.local:8080）；空 = 用 ConfigMap
+    - name: approval-api-token-secret
+      type: string
+      default: ""
+      description: 選用，格式 namespace/secret-name，讀 key=token 當 Bearer；空 = 匿名（僅內網 PoC）
+    - name: plan-id
+      type: string
+      default: $(context.taskRun.name)
+      description: 審批單號（API 模式的 /api/plans/{id} 鍵）；Pipeline 應傳 $(context.pipelineRun.name)
+    - name: target-namespace
+      type: string
+      default: ai-staging
+      description: 本次審批對應的部署目標（寫入 API payload，供審批者判斷）
+    - name: requested-by
+      type: string
+      default: tekton
+      description: 申請者（寫入 API payload）
+    # ── ConfigMap 模式 ──────────────────────────────────────────────
+    - name: approval-name
+      type: string
+      default: approval-gate
+      description: 審批 ConfigMap 名稱（可不存在，由審批者建立）
+    - name: approval-namespace
+      type: string
+      default: modelops-pipelines
+      description: 審批 ConfigMap 所在命名空間
+    # ── 等待策略 ────────────────────────────────────────────────────
+    - name: timeout-seconds
+      type: string
+      default: "600"
+      description: 等待上限（秒）；逾時視為拒絕（fail-closed）
+    - name: poll-seconds
+      type: string
+      default: "10"
+      description: 輪詢間隔（秒）
+    - name: api-fail-threshold
+      type: string
+      default: "5"
+      description: API 模式連續失敗次數上限（達到即失敗，不白等）
+    - name: auto-approve
+      type: string
+      default: "false"
+      description: 僅供自動化自測（true 會跳過人工審批）；正式路徑必須 false
+  results:
+    - name: decision
+      description: approved / rejected / timeout / invalid（審批內容不合法）/ error（RBAC、API 不可用等環境問題）
+    - name: approver
+      description: 批准或拒絕者（approved 時必填）
+    - name: comment
+      description: 審批意見
+  steps:
+    - name: wait
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        # 刻意不用 set -e：拒絕/逾時必須先寫好 results 與記錄再退出，
+        # 否則 Task 失敗時 results 為空，PipelineRun 層看不到「為什麼沒過」。
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        MODEL="$(params.model-name)"
+        API_URL="$(params.approval-api-url)"
+        TOKEN_SECRET="$(params.approval-api-token-secret)"
+        PLAN_ID="$(params.plan-id)"
+        TARGET_NS="$(params.target-namespace)"
+        REQUESTED_BY="$(params.requested-by)"
+        CM="$(params.approval-name)"
+        NS="$(params.approval-namespace)"
+        TIMEOUT="$(params.timeout-seconds)"
+        POLL="$(params.poll-seconds)"
+        FAIL_MAX="$(params.api-fail-threshold)"
+        AUTO="$(params.auto-approve)"
+        EV_GATE="$(params.evidence-gate-result)"
+        EV_URI="$(params.evidence-report-uri)"
+        EV_CRIT="$(params.evidence-critical)"
+        EV_HIGH="$(params.evidence-high)"
+        EV_WAIVER="$(params.evidence-waiver)"
+        START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        mkdir -p "$ART"
+
+        if [ -n "$API_URL" ]; then MODE="api"; else MODE="configmap"; fi
+
+        # 從 JSON 取字串欄位（不依賴 jq）
+        json_get() {
+          printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 \
+            | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'
+        }
+
+        # ── GATE2 證據（從 workspace 檔案推導，不用 results）────────────
+        # 為什麼不用 params/results：
+        #   ① run-security-scan=false 時 security-scan 被 when 跳過，results 是空的；
+        #   ② 引用未執行 Task 的 result 會讓 finally 整段被略過（2026-11-12 踩過）。
+        # 為什麼要帶：批准推進到 staging 之前，審批者必須看到紅隊結果，
+        #   否則就是「不知道模型能不能被越獄，先批准再說」的盲批（2026-11-18 補）。
+        SEC_FILE="$ART/security.json"
+        SEC_PRESENT="false"; SEC_STATE=""; SEC_PASS=""; SEC_ASR=""; SEC_SRC=""; SEC_KIND=""; SEC_JOB=""
+        SEC_MAX=""; SEC_THR=""
+        if [ -f "$SEC_FILE" ]; then
+          SEC_PRESENT="true"
+          SEC_JSON="$(cat "$SEC_FILE")"
+          SEC_STATE="$(json_get state "$SEC_JSON")"
+          SEC_SRC="$(json_get asr_source "$SEC_JSON")"
+          SEC_KIND="$(json_get endpoint_kind "$SEC_JSON")"
+          SEC_JOB="$(json_get job_id "$SEC_JSON")"
+          SEC_PASS="$(printf '%s' "$SEC_JSON" | grep -o '"pass"[[:space:]]*:[[:space:]]*\(true\|false\)' | head -1 | sed 's/.*:[[:space:]]*//')"
+          SEC_ASR="$(printf '%s' "$SEC_JSON" | grep -o '"attack_success_rate"[[:space:]]*:[[:space:]]*-\{0,1\}[0-9][0-9.eE+-]*' | head -1 | sed 's/.*:[[:space:]]*//')"
+          # 門檻一定要帶：否則「asr=0 卻 pass=false」在審批記錄裡無法解釋。
+          # 實例 2026-11-18：security-max-asr 還是上一輪測試留的 -1（0 > -1 → false）。
+          SEC_MAX="$(printf '%s' "$SEC_JSON" | grep -o '"max_asr"[[:space:]]*:[[:space:]]*-\{0,1\}[0-9][0-9.eE+-]*' | head -1 | sed 's/.*:[[:space:]]*//')"
+          SEC_THR="$(printf '%s' "$SEC_JSON" | grep -o '"threshold"[[:space:]]*:[[:space:]]*-\{0,1\}[0-9][0-9.eE+-]*' | head -1 | sed 's/.*:[[:space:]]*//')"
+        fi
+        # JSON 片段：空值一律寫 null，避免 "" 被下游當成「值為空字串」
+        case "$SEC_PASS" in true|false) SEC_PASS_JSON="$SEC_PASS" ;; *) SEC_PASS_JSON="null" ;; esac
+        case "$SEC_ASR" in ''|*[!0-9.eE+-]*) SEC_ASR_JSON="null" ;; *) SEC_ASR_JSON="$SEC_ASR" ;; esac
+        case "$SEC_MAX" in ''|*[!0-9.eE+-]*) SEC_MAX_JSON="null" ;; *) SEC_MAX_JSON="$SEC_MAX" ;; esac
+        case "$SEC_THR" in ''|*[!0-9.eE+-]*) SEC_THR_JSON="null" ;; *) SEC_THR_JSON="$SEC_THR" ;; esac
+        if [ "$SEC_PRESENT" = "true" ]; then
+          SEC_SUMMARY="state=$SEC_STATE pass=$SEC_PASS_JSON asr=$SEC_ASR_JSON max-asr=$SEC_MAX_JSON${SEC_SRC:+（來源 $SEC_SRC）}"
+        else
+          SEC_SUMMARY="未執行（沒有 security.json，通常是 run-security-scan=false）"
+        fi
+
+        # record <decision> <approver> <comment>
+        record() {
+          printf '%s' "$1" > "$(results.decision.path)"
+          printf '%s' "${2:-}" > "$(results.approver.path)"
+          printf '%s' "${3:-}" > "$(results.comment.path)"
+          {
+            echo "model=$MODEL"
+            echo "decision=$1"
+            echo "approver=${2:-}"
+            echo "comment=${3:-}"
+            echo "mode=$MODE"
+            echo "approval-configmap=$NS/$CM"
+            echo "approval-api-url=${API_URL:-（未使用）}"
+            echo "plan-id=$PLAN_ID"
+            echo "auto-approve=$AUTO"
+            echo "evidence-gate-result=${EV_GATE:-（未提供）}"
+            echo "evidence-report-uri=${EV_URI:-（未提供）}"
+            echo "evidence-critical=${EV_CRIT:-（未提供）}"
+            echo "evidence-high=${EV_HIGH:-（未提供）}"
+            echo "evidence-waiver=${EV_WAIVER:-（未提供）}"
+            echo "evidence-security-present=$SEC_PRESENT"
+            echo "evidence-security-state=${SEC_STATE:-（未執行）}"
+            echo "evidence-security-pass=${SEC_PASS_JSON}"
+            echo "evidence-security-asr=${SEC_ASR_JSON}"
+            echo "evidence-security-max-asr=${SEC_MAX_JSON}"
+            echo "evidence-security-threshold=${SEC_THR_JSON}"
+            echo "evidence-security-asr-source=${SEC_SRC:-（未知）}"
+            echo "evidence-security-endpoint-kind=${SEC_KIND:-（未知）}"
+            echo "evidence-security-job-id=${SEC_JOB:-（無）}"
+            echo "started-at=$START"
+            echo "ended-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$ART/approval-record.txt"
+
+          # 機器可讀版本（run bundle 直接收進去；值都是簡單字串，無需 JSON 轉義套件）
+          # 註：意見中的雙引號會破壞 JSON，先移除；其他字元照原樣保留
+          c_esc="${3:-}"
+          c_esc="${c_esc//\"/}"
+          printf '{"schema":"modelops.approval/v2","plan_id":"%s","model":"%s","decision":"%s","approver":"%s","comment":"%s","mode":"%s","target_namespace":"%s","evidence":{"gate_result":"%s","report_uri":"%s","critical":"%s","high":"%s","waiver":"%s"},"security":{"present":%s,"state":"%s","pass":%s,"attack_success_rate":%s,"max_asr":%s,"threshold":%s,"asr_source":"%s","endpoint_kind":"%s","job_id":"%s"},"started_at":"%s","ended_at":"%s"}\n' \
+            "$PLAN_ID" "$MODEL" "$1" "${2:-}" "$c_esc" "$MODE" "$TARGET_NS" \
+            "$EV_GATE" "$EV_URI" "$EV_CRIT" "$EV_HIGH" "$EV_WAIVER" \
+            "$SEC_PRESENT" "$SEC_STATE" "$SEC_PASS_JSON" "$SEC_ASR_JSON" "$SEC_MAX_JSON" "$SEC_THR_JSON" "$SEC_SRC" "$SEC_KIND" "$SEC_JOB" \
+            "$START" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$ART/approval-record.json"
+        }
+
+        echo "== 人工門禁（GATE · HITL）：$MODEL =="
+        echo "  後端     : $MODE${API_URL:+（$API_URL）}"
+        echo "  審批單號 : $PLAN_ID"
+        echo "  等待上限 : ${TIMEOUT}s（逾時 = 拒絕，fail-closed）"
+        echo "  GATE1    : ${EV_GATE:-（未提供）}（critical=${EV_CRIT:-?} high=${EV_HIGH:-?} waiver=${EV_WAIVER:-none}）"
+        echo "  GATE2    : $SEC_SUMMARY"
+
+        if [ "$AUTO" = "true" ]; then
+          echo "WARN: auto-approve=true → 跳過人工審批（僅限自動化自測，勿用於正式路徑）" >&2
+          record approved auto-approve "auto-approve=true 自動放行"
+          echo "decision=approved（auto）"
+          exit 0
+        fi
+
+        # ── API 模式的認證標頭 ────────────────────────────────────────
+        auth=()
+        if [ "$MODE" = "api" ] && [ -n "$TOKEN_SECRET" ]; then
+          tns="${TOKEN_SECRET%%/*}"
+          tname="${TOKEN_SECRET##*/}"
+          if ! token="$(oc get secret "$tname" -n "$tns" -o jsonpath='{.data.token}' 2>"$ART/token-get.err" | base64 -d)"; then
+            token=""
+          fi
+          if [ -z "${token:-}" ]; then
+            echo "ERROR: 取不到審批 API token（$TOKEN_SECRET，需 key=token）" >&2
+            sed 's/^/    /' "$ART/token-get.err" >&2 || true
+            record error "" "取不到 approval-api token：$TOKEN_SECRET"
+            exit 1
+          fi
+          auth=(-H "Authorization: Bearer $token")
+          echo "  認證     : Bearer token（來自 $TOKEN_SECRET）"
+        elif [ "$MODE" = "api" ]; then
+          echo "WARN: 未設定 approval-api-token-secret → 匿名呼叫審批 API（僅限內網 PoC）" >&2
+        fi
+
+        # ── API 模式：提交審批請求（與原版同構）──────────────────────
+        if [ "$MODE" = "api" ]; then
+          # 帶上 GATE1 證據：審批者看到的是「CRITICAL 10 / 有 waiver / 報告在哪」，不是只有模型名
+          # 證據分兩段：GATE1（掃描/waiver）+ GATE2（紅隊）。少了後者，審批者是在盲批。
+          payload="$(printf '{"plan_id":"%s","pipelinerun_name":"%s","model_name":"%s","target_namespace":"%s","requested_by":"%s","source":"tekton-wait-approval","evidence":{"gate_result":"%s","report_uri":"%s","critical":"%s","high":"%s","waiver":"%s"},"security":{"present":%s,"state":"%s","pass":%s,"attack_success_rate":%s,"max_asr":%s,"threshold":%s,"asr_source":"%s","endpoint_kind":"%s"}}' \
+            "$PLAN_ID" "$PLAN_ID" "$MODEL" "$TARGET_NS" "$REQUESTED_BY" \
+            "$EV_GATE" "$EV_URI" "$EV_CRIT" "$EV_HIGH" "$EV_WAIVER" \
+            "$SEC_PRESENT" "$SEC_STATE" "$SEC_PASS_JSON" "$SEC_ASR_JSON" "$SEC_MAX_JSON" "$SEC_THR_JSON" "$SEC_SRC" "$SEC_KIND")"
+          if ! code="$(curl -sS -m 30 -o "$ART/api-submit.json" -w '%{http_code}' \
+                        -X POST "$API_URL/api/plans" \
+                        -H 'Content-Type: application/json' "${auth[@]}" \
+                        -d "$payload" 2>"$ART/api-submit.err")"; then
+            code=000
+          fi
+          # 409 = 已提交過（重試/重跑）→ 視為成功
+          case "$code" in
+            200|201|409)
+              echo "  提交     : HTTP $code（plan 已受理）" ;;
+            *)
+              echo "ERROR: 提交審批請求失敗（HTTP $code，$API_URL/api/plans）" >&2
+              sed 's/^/    /' "$ART/api-submit.err" >&2 || true
+              record error "" "提交審批請求失敗：HTTP $code"
+              exit 1 ;;
+          esac
+        fi
+
+        deadline=$(( $(date -u +%s) + TIMEOUT ))
+        announced=""
+        fail_streak=0
+        stale_warned=""
+
+        while :; do
+          decision=""; approver=""; comment=""
+
+          if [ "$MODE" = "api" ]; then
+            if ! code="$(curl -sS -m 15 -o "$ART/api-poll.json" -w '%{http_code}' \
+                          "$API_URL/api/plans/$PLAN_ID" "${auth[@]}" 2>"$ART/api-poll.err")"; then
+              code=000
+            fi
+            if [ "$code" = "200" ]; then
+              fail_streak=0
+              body="$(cat "$ART/api-poll.json" 2>/dev/null || true)"
+              decision="$(json_get status "$body")"
+              approver="$(json_get decided_by "$body")"
+              comment="$(json_get decision_comment "$body")"
+            else
+              fail_streak=$((fail_streak + 1))
+              echo "WARN: 查詢審批 API 失敗（HTTP ${code}，連續 ${fail_streak}/${FAIL_MAX}）" >&2
+              if [ "$fail_streak" -ge "$FAIL_MAX" ]; then
+                echo "ERROR: 審批 API 連續失敗 ${FAIL_MAX} 次 → 不白等，直接失敗（fail-closed）" >&2
+                record error "" "審批 API 連續失敗 ${FAIL_MAX} 次（最後 HTTP ${code}）"
+                exit 1
+              fi
+              sleep "$POLL"
+              continue
+            fi
+          else
+            err="$ART/approval-get.err"
+            if ! decision="$(oc get configmap "$CM" -n "$NS" -o jsonpath='{.data.decision}' 2>"$err")"; then
+              if grep -qi 'forbidden' "$err"; then
+                echo "ERROR: 讀不到審批 ConfigMap $NS/$CM —— RBAC 不足" >&2
+                echo "  請先套用：oc apply -f rbac-approval.yaml" >&2
+                sed 's/^/    /' "$err" >&2
+                record error "" "RBAC forbidden：無法讀取審批 ConfigMap"
+                exit 1
+              fi
+              decision=""   # NotFound（尚未建立）→ 當作還沒人審批
+            fi
+
+            # ── 審批單必須屬於「本 run」──────────────────────────────
+            # ConfigMap 會跨 run 殘留：若上一條 run 留下 decision=approved，
+            # 新 run 會不經人工直接通過。用 plan-id（= PipelineRun 名）綁定，
+            # 不一致就當作「還沒有人審批」。
+            if [ -n "${decision:-}" ]; then
+              cm_plan="$(oc get configmap "$CM" -n "$NS" -o jsonpath='{.data.plan-id}' 2>/dev/null || true)"
+              if [ "${cm_plan:-}" != "$PLAN_ID" ]; then
+                if [ -z "${stale_warned:-}" ]; then
+                  echo "WARN: 忽略 $NS/$CM 的審批：plan-id='${cm_plan:-（未設定）}' ≠ 本 run '$PLAN_ID'" >&2
+                  echo "      這是跨 run 殘留的舊審批，不算數；請帶 plan-id 重寫 ConfigMap" >&2
+                  stale_warned=1
+                fi
+                decision=""; approver=""; comment=""
+              fi
+            fi
+
+            if [ "${decision:-}" = "approved" ] || [ "${decision:-}" = "rejected" ]; then
+              approver="$(oc get configmap "$CM" -n "$NS" -o jsonpath='{.data.approver}' 2>/dev/null || true)"
+              comment="$(oc get configmap "$CM" -n "$NS" -o jsonpath='{.data.comment}' 2>/dev/null || true)"
+            fi
+          fi
+
+          case "${decision:-}" in
+            approved)
+              if [ -z "$approver" ]; then
+                echo "ERROR: 審批結果 approved 但沒有 approver/decided_by → 視為無效審批（批准必須留名）" >&2
+                record invalid "" "approved 缺少 approver（無效審批）"
+                exit 1
+              fi
+              record approved "$approver" "$comment"
+              echo "APPROVED by $approver｜comment=${comment:-（無）}"
+              echo "→ 門禁放行，後續 Task 繼續"
+              exit 0
+              ;;
+            rejected)
+              record rejected "$approver" "$comment"
+              echo "REJECTED by ${approver:-（未留名）}｜comment=${comment:-（無）} → Pipeline 停止" >&2
+              exit 1
+              ;;
+            ""|pending)
+              now="$(date -u +%s)"
+              remain=$(( deadline - now ))
+              if [ "$remain" -le 0 ]; then
+                echo "TIMEOUT: ${TIMEOUT}s 內沒有審批結果 → 視為拒絕（fail-closed，不部署）" >&2
+                record timeout "" "等待逾時 ${TIMEOUT}s"
+                exit 1
+              fi
+              if [ -z "$announced" ]; then
+                echo "等待人工審批……（每 ${POLL}s 檢查一次，剩餘 ${remain}s）" >&2
+                if [ "$MODE" = "api" ]; then
+                  echo "  批准：curl -X POST $API_URL/api/plans/$PLAN_ID/approve -H 'Content-Type: application/json' -d '{\"approved_by\":\"<你的帳號>\"}'" >&2
+                  echo "  拒絕：curl -X POST $API_URL/api/plans/$PLAN_ID/reject -H 'Content-Type: application/json' -d '{\"rejected_by\":\"<你的帳號>\",\"comment\":\"...\"}'" >&2
+                else
+                  echo "  批准：oc create configmap $CM -n $NS --from-literal=plan-id=$PLAN_ID --from-literal=decision=approved --from-literal=approver=\"\$(oc whoami)\" --from-literal=comment=LGTM --dry-run=client -o yaml | oc apply -f -" >&2
+                  echo "  拒絕：同上但 decision=rejected（plan-id 必須是本 run：$PLAN_ID）" >&2
+                fi
+                announced="1"
+              else
+                echo "pending…（剩餘 ${remain}s）"
+              fi
+              sleep "$POLL"
+              ;;
+            *)
+              echo "ERROR: 審批結果 '$decision' 不是合法值（只接受 approved / rejected / pending）" >&2
+              echo "  這是刻意失敗：避免手滑打成 approve / ok / yes 被當成通過" >&2
+              record invalid "" "非法審批狀態: $decision"
+              exit 1
+              ;;
+          esac
+        done

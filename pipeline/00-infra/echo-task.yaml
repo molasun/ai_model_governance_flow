@@ -1,0 +1,35 @@
+# echo-task —— M0 基建驗證用的最小 Task
+#
+# 目的：驗證 Tekton 的「參數傳遞 + 結果回傳」機制是否正常。
+#   單一步驟：echo 一個參數，並把結果寫進 taskResult，供 Pipeline 取回。
+#
+# 這是最小可運行單元，不碰任何模型邏輯；通過後 M1 的 resolve-model / deploy-model
+# 會沿用同樣的「params 進、results 出」契約。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: echo-task
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 回顯一個輸入字串，並輸出到 taskResult（M0 基建驗證）
+  params:
+    - name: message
+      type: string
+      description: 要回顯的字串
+      default: "hello-m0"
+  results:
+    - name: echoed
+      description: 回顯後的字串（含時間戳）
+  steps:
+    - name: echo
+      image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+      script: |
+        #!/bin/sh
+        set -e
+        msg="$(params.message)"
+        out="echoed: ${msg} @ $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "${out}"
+        # 把結果寫進 taskResult 檔案（Tekton 會從這裡讀回 .status.taskResults）
+        printf '%s' "${out}" > "$(results.echoed.path)"

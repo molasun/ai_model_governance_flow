@@ -1,0 +1,39 @@
+# mock-pipeline —— M0 基建驗證用的最小 Pipeline
+#
+# 目的：驗證 Pipeline 能「串接 Task + 傳遞參數 + 取回結果」。
+#   兩個 echo-task 串接：
+#     step1 回顯 pipeline 參數 → 產生結果
+#     step2 接收 step1 的結果當輸入 → 再回顯一次（驗證 taskResults 串接）
+#
+# 通過判據：
+#   PipelineRun Succeeded，且 step2 的結果包含 step1 的結果字串
+#   （證明參數 + 結果的傳遞鏈路都通）。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: mock-pipeline
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: M0 基建驗證：串接兩個 echo-task，驗證參數與結果傳遞
+  params:
+    - name: message
+      type: string
+      description: 傳給第一個 task 的字串
+      default: "m0-pipeline"
+  tasks:
+    - name: step1
+      taskRef:
+        name: echo-task
+      params:
+        - name: message
+          value: "$(params.message)"
+    - name: step2
+      runAfter:
+        - step1
+      taskRef:
+        name: echo-task
+      params:
+        - name: message
+          value: "from-step1: $(tasks.step1.results.echoed)"

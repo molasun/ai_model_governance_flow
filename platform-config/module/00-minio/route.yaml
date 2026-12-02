@@ -1,0 +1,25 @@
+# MinIO Console 對外入口（非 operator 產物，由本模組自行管理）
+#
+# 只暴露 console（9090）；S3 API（9000）留在叢集內，應用走
+#   http://minio-svc.minio-dev.svc.cluster.local:9000
+# 避免把物件儲存端點整體暴露到外部。
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: minio
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/name: minio
+    app.kubernetes.io/component: console
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  to:
+    kind: Service
+    name: minio-svc
+    weight: 100
+  port:
+    targetPort: console
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None

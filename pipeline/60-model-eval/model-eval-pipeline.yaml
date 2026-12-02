@@ -1,0 +1,224 @@
+# model-eval —— 以「模型」為單位的品質評估（Eval as a Service，非阻斷）
+#
+# 與 Phase 1 的關係（設計決策，詳見 README）：
+#   **執行上分開、判斷上聚合**。
+#   - 分開：評測耗時（分鐘級）、依賴 EvalHub、可重複跑；Phase 1 要保持快且自動，
+#     不該因為 EvalHub 掛掉而失敗。
+#   - 聚合：兩者寫同一種審計包（`runs/<model>/<run-id>/bundle.json`），只差 `stage` 欄位
+#     （phase1 / eval），所以「這個模型的所有判斷」可以用同一個前綴撈出來。
+#
+# 若之後想把評測併進主線，不必改 Task：
+#   在 `40-phase1-full` 加一個 `when: run-benchmark=true` 的 benchmark task 即可，
+#   其 results（state / report-uri）本來就設計成可被下游讀取。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: model-eval
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 對已部署的模型跑 GuideLLM（經 EvalHub），產出效能報告與 run bundle
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: artifacts
+      description: 報告與審計包暫存（必須跨 TaskRun 共用 → 用 volumeClaimTemplate）
+  params:
+    - name: model-name
+      type: string
+      description: 受測模型名稱（也用作 S3 路徑與 job 名）
+    - name: model-id
+      type: string
+      default: auto
+      description: 推理 API 認得的 model 名稱；auto = 從 /v1/models 自動取
+    - name: target-url
+      type: string
+      default: ""
+      description: 推理端點（含 /v1）；空則由 model-namespace + LLMInferenceService 解析
+    - name: target-scheme
+      type: string
+      default: ""
+      description: http / https；空 = 自動（依 Service 的 appProtocol/port name 判斷）
+    - name: model-namespace
+      type: string
+      default: ""
+      description: target-url 留空時必填（例如 ai-sandbox / ai-staging）
+    - name: model-auth-secret
+      type: string
+      default: ""
+      description: >-
+        受測端需要認證時，填 EvalHub job namespace 內的 Secret 名（key 必須叫 api-key）。
+        外部模型（MaaS 或直打上游）幾乎都需要；Task 只傳名字，由 EvalHub sidecar 注入。
+    - name: processor
+      type: string
+      default: "unsloth/Llama-3.2-3B-Instruct"
+      description: >-
+        合成資料的 tokenizer（GuideLLM --processor）。留空 = adapter 預設 gpt2，
+        會產生亂碼 prompt 導致所有請求失敗。meta-llama/* 是 gated repo，須有 hf-token。
+    # ── EvalHub ────────────────────────────────────────────────────
+    - name: evalhub-url
+      type: string
+      default: ""
+      description: EvalHub 位址（host 或完整 URL）
+    - name: evalhub-token-secret
+      type: string
+      default: ""
+      description: namespace/secret-name（key=token）；建議用 Secret，不要明文
+    - name: tenant-ns
+      type: string
+      default: evalhub
+    - name: provider-id
+      type: string
+      default: guidellm
+    - name: benchmark-id
+      type: string
+      default: auto
+      description: benchmarks[].id；auto = 向 EvalHub /benchmarks 自動挑（provider 名不是合法 id）
+    # ── 負載與等待 ─────────────────────────────────────────────────
+    - name: profile
+      type: string
+      default: constant
+    - name: rate
+      type: string
+      default: "1"
+    - name: max-seconds
+      type: string
+      default: "60"
+    - name: max-requests
+      type: string
+      default: "60"
+    - name: timeout-minutes
+      type: string
+      default: "15"
+    - name: benchmark-required
+      type: string
+      default: "false"
+      description: true = 只有 completed 才算成功（升級成 Gate 時用）
+    # ── 審計包 ─────────────────────────────────────────────────────
+    - name: bundle-bucket
+      type: string
+      default: modelops-artifacts
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+  results:
+    - name: job-id
+      value: $(tasks.benchmark.results.job-id)
+    - name: state
+      value: $(tasks.benchmark.results.state)
+    - name: output-tps
+      value: $(tasks.benchmark.results.output-tps)
+    - name: requests-per-sec
+      value: $(tasks.benchmark.results.requests-per-sec)
+    - name: mean-ttft-ms
+      value: $(tasks.benchmark.results.mean-ttft-ms)
+    - name: mean-itl-ms
+      value: $(tasks.benchmark.results.mean-itl-ms)
+    - name: report-uri
+      value: $(tasks.benchmark.results.report-uri)
+    - name: endpoint-source
+      value: $(tasks.benchmark.results.endpoint-source)
+    - name: bundle-uri
+      value: $(finally.upload-run-bundle.results.bundle-uri)
+  tasks:
+    # ⓪ token 前置檢查（與 phase1-full 共用同一個 Task）：失效就 5 秒失敗，不白跑評測
+    - name: check-evalhub
+      taskRef:
+        name: check-evalhub-token
+      params:
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: tenant-ns
+          value: $(params.tenant-ns)
+    - name: benchmark
+      runAfter:
+        - check-evalhub
+      taskRef:
+        name: benchmark-guidellm
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-id
+          value: $(params.model-id)
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: target-url
+          value: $(params.target-url)
+        - name: target-scheme
+          value: $(params.target-scheme)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: model-auth-secret
+          value: $(params.model-auth-secret)
+        - name: processor
+          value: $(params.processor)
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: tenant-ns
+          value: $(params.tenant-ns)
+        - name: provider-id
+          value: $(params.provider-id)
+        - name: benchmark-id
+          value: $(params.benchmark-id)
+        - name: profile
+          value: $(params.profile)
+        - name: rate
+          value: $(params.rate)
+        - name: max-seconds
+          value: $(params.max-seconds)
+        - name: max-requests
+          value: $(params.max-requests)
+        - name: timeout-minutes
+          value: $(params.timeout-minutes)
+        - name: benchmark-required
+          value: $(params.benchmark-required)
+
+  finally:
+    # 評測不阻斷主線，但審計包要留（stage=eval）
+    - name: upload-run-bundle
+      taskRef:
+        name: upload-run-bundle
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: model-name
+          value: $(params.model-name)
+        - name: stage
+          value: eval
+        # 評測摘要的備援來源：workspace 讀不到 benchmark.json 時（實測會發生）用這些 results
+        - name: bench-state
+          value: $(tasks.benchmark.results.state)
+        - name: bench-job-id
+          value: $(tasks.benchmark.results.job-id)
+        - name: bench-tps
+          value: $(tasks.benchmark.results.output-tps)
+        - name: bench-rps
+          value: $(tasks.benchmark.results.requests-per-sec)
+        - name: bench-ttft-ms
+          value: $(tasks.benchmark.results.mean-ttft-ms)
+        - name: bench-itl-ms
+          value: $(tasks.benchmark.results.mean-itl-ms)
+        - name: bench-uri
+          value: $(tasks.benchmark.results.report-uri)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        - name: pipeline-status
+          value: $(tasks.status)

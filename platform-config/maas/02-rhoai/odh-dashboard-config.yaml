@@ -1,0 +1,43 @@
+# OdhDashboardConfig —— RHOAI Dashboard 功能開關（OCP 4.22 + RHOAI 3.5）
+#
+# 治理說明：odh-dashboard-config 由 RHOAI operator 建立（dashboard 安裝時自動產生），
+#           本檔為「配置覆蓋」。
+#   - **刻意不加 managed-by label**——operator 會 reconcile 此資源，刪除即被重建且語義不明；
+#     cleanup 不刪除本資源。
+#   - 改用 modified-by annotation（governance.modelops/modified-by）：cleanup 的 maas 模組
+#     據此還原「與 MaaS 直接相關的 Dashboard 開關」（modelAsService / externalModels → false）。
+#     其餘開關（genAiStudio、disable* 等）不逐欄還原，cleanup 以 WARN 列出。
+#
+# MaaS 相關開關：
+#   modelAsService: true      → Dashboard 顯示 MaaS 部署頁
+#   externalModels: true      → Deployments 下顯示 External models 頁籤（Technology Preview）
+#   genAiStudio: true         → GenAI Studio / Playground 入口（需 DSC ogx 組件）
+apiVersion: opendatahub.io/v1alpha
+kind: OdhDashboardConfig
+metadata:
+  name: odh-dashboard-config
+  labels:
+    app.kubernetes.io/part-of: rhods-dashboard
+    app.opendatahub.io/rhods-dashboard: "true"
+  annotations:
+    # 「修改既有資源」的歸屬標記（cleanup 依此還原 MaaS 相關 Dashboard 開關）
+    governance.modelops/modified-by: ai-model-governance-flow
+  namespace: redhat-ods-applications
+spec:
+  dashboardConfig:
+    disableKServeMetrics: false
+    disableLMEval: false
+    disableModelCatalog: false
+    disableModelRegistry: false
+    disableTracking: false
+    genAiStudio: true
+    modelAsService: true
+    observabilityDashboard: true
+    externalModels: true
+  hardwareProfileOrder: []
+  notebookController:
+    enabled: true
+    notebookNamespace: rhods-notebooks
+    pvcSize: 20Gi
+  templateDisablement: []
+  templateOrder: []

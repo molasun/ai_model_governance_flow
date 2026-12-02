@@ -1,0 +1,698 @@
+# benchmark-guidellm —— 透過 EvalHub 觸發 GuideLLM，產出效能報告（非阻斷）
+#
+# 定位：**Eval as a Service** 的客戶端。本 Task 不自己跑壓測、不自己算指標，
+#   只做四件事：提交 job → 輪詢狀態 → 取回結果 → 落檔／上 S3。
+#   真正的執行與 SLO 判定在 EvalHub（provider = guidellm）。
+#
+# 對應原版 ModelOps 的 `guidellm-benchmark-task.yaml`，但修掉它四個實質缺陷：
+#   1. 原版宣告了 results 卻從不寫 $(results.*.path) → 下游永遠拿到空字串。本版全部寫。
+#   2. 原版 token 用明文 param（會落到 PipelineRun CR）。本版只收 Secret 參照。
+#   3. 原版 job `failed`/`cancelled` 時 Task 仍 SUCCESS（假通過）。本版寫進 state，
+#      並由 `benchmark-required` 決定要不要因此失敗（預設 false＝只記錄）。
+#   4. 原版靠 `{TIMESTAMP}_` 檔名 glob 傳遞。本版用固定檔名 + results，不靠檔名約定。
+#
+# 非阻斷（預設）：benchmark-required=false → 任何失敗（EvalHub 不可用／job failed／逾時）
+#   都只記錄 state 並 exit 0，讓「品質評估」不擋住「安全治理」的主線。
+#   要升級成 Gate（例如 staging 晉升前必須達標）時，把 benchmark-required 設 true 即可，
+#   不需要改 Task。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: benchmark-guidellm
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 經 EvalHub 觸發 GuideLLM 壓測，結果落 S3（預設非阻斷）
+  workspaces:
+    - name: artifacts
+      description: 報告與摘要輸出（benchmark.json / evalhub-job.json）
+  params:
+    # ── 受測模型 ────────────────────────────────────────────────────
+    - name: model-name
+      type: string
+      description: 模型名稱（用於 job 名、S3 路徑、報告欄位；通常 = KServe 資源名）
+    - name: model-id
+      type: string
+      default: auto
+      description: 送給推理端點的 model 欄位；auto = GET /v1/models 自動取（實測 KServe 資源名 ≠ 模型自稱 id）
+    - name: run-id
+      type: string
+      default: $(context.taskRun.name)
+      description: 本次評測的識別（Pipeline 建議傳 $(context.pipelineRun.name)，與 bundle 對齊）
+    - name: target-url
+      type: string
+      default: ""
+      description: 推理端點（含 /v1）；空則用 oc 從 LLMInferenceService / Service 解析
+    - name: target-scheme
+      type: string
+      default: ""
+      description: http / https；空 = 自動（Service 的 appProtocol/port name 為 https 時用 https）
+    - name: model-namespace
+      type: string
+      default: ""
+      description: 搭配 target-url 留空時使用（LLMInferenceService 所在 ns）
+    # ── EvalHub ────────────────────────────────────────────────────
+    - name: evalhub-url
+      type: string
+      default: ""
+      description: EvalHub 位址（可帶 scheme，或只給 host；只給 host 時自動補 https://）
+    - name: evalhub-token-secret
+      type: string
+      default: ""
+      description: namespace/secret-name（key=token）；空則用 SA token（oc whoami -t）
+    - name: tenant-ns
+      type: string
+      default: evalhub
+      description: X-Tenant 標頭（EvalHub 需要的租戶命名空間）
+    - name: provider-id
+      type: string
+      default: guidellm
+    - name: benchmark-id
+      type: string
+      default: auto
+      description: benchmarks[].id；auto = 向 EvalHub GET /benchmarks 自動挑（與 profile 同名者優先）。注意：provider 名（guidellm）不是合法的 id
+    # ── 負載參數（預設是冒煙級，不是容量評估）──────────────────────
+    - name: profile
+      type: string
+      default: constant
+      description: constant / sweep / throughput
+    - name: rate
+      type: string
+      default: "1"
+      description: 每秒請求數（單一數值；sweep 由 EvalHub 端展開）
+    - name: max-seconds
+      type: string
+      default: "60"
+    - name: max-requests
+      type: string
+      default: "60"
+    - name: processor
+      type: string
+      default: "unsloth/Llama-3.2-3B-Instruct"
+      description: >-
+        合成資料用的 tokenizer（GuideLLM --processor）。留空 = adapter 預設 gpt2，
+        但 gpt2 詞表產生的亂碼 prompt 會讓真模型全部回 0 token（實測 Err=5120）。
+        注意 meta-llama/* 是 gated repo，沒有 hf-token 會直接 Data deserialization failed。
+    - name: model-auth-secret
+      type: string
+      default: ""
+      description: >-
+        受測端需要認證時，填 EvalHub job namespace 內的 Secret 名稱（key 必須叫 api-key）。
+        Task 本身不會讀它（pipeline-runner 無權限），只把名字塞進 model.auth.secret_ref，
+        由 EvalHub 的 sidecar 注入 Authorization: Bearer <api-key>。
+    # ── 等待策略 ────────────────────────────────────────────────────
+    - name: timeout-minutes
+      type: string
+      default: "15"
+      description: 輪詢上限（實測 60 reqs/60s 約 83s 完成）。逾時只記 state=timeout，不再自動 DELETE
+    - name: cancel-on-timeout
+      type: string
+      default: "false"
+      description: >-
+        true 才在逾時時 DELETE job。預設 false：adapter 映像 6.6GB，啟動可能數分鐘，
+        太早取消會讓 adapter 之後的每個 status event 都 409（The job can not be running because it is 'cancelled'）
+    - name: poll-seconds
+      type: string
+      default: "10"
+    - name: insecure-tls
+      type: string
+      default: "true"
+      description: 叢集 Route 多為自簽憑證；設 false 表示嚴格驗證（需正確 CA）
+    - name: benchmark-required
+      type: string
+      default: "false"
+      description: true = 只有 state=completed 才讓 Task 成功（升級成 Gate 時使用）
+    # ── S3 ────────────────────────────────────────────────────────
+    - name: bucket
+      type: string
+      default: modelops-artifacts
+    - name: prefix
+      type: string
+      default: benchmarks
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+  results:
+    - name: job-id
+      description: EvalHub 作業 ID（空字串 = 提交失敗）
+    - name: state
+      description: completed / failed / cancelled / timeout / error
+    - name: output-tps
+      description: output tokens per second（取不到為 0）
+    - name: requests-per-sec
+      description: requests per second（取不到為 0）
+    - name: mean-ttft-ms
+      description: 平均首字延遲（ms，取不到為 0）
+    - name: mean-itl-ms
+      description: 平均 inter-token latency（ms，取不到為 0）
+    - name: report-uri
+      description: 報告在 S3 的位置（上傳失敗為 skipped）
+    - name: endpoint-source
+      description: >-
+        端點從哪來：pipeline（由上游 deploy-model 的 model-url 帶入）/
+        auto:bridge（沙箱明文橋）/ auto:address（status.address.url）/
+        auto:service（同名 Service）/ auto:external（status.url，需 API key）
+  steps:
+    - name: submit-poll-report
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: MC_CONFIG_DIR
+          value: $(workspaces.artifacts.path)/mc
+      script: |
+        #!/bin/bash
+        # 不用 set -e：非阻斷模式下任何失敗都要先寫好 results / benchmark.json 再收尾，
+        # 否則下游看不到「為什麼沒有數字」。
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        MODEL="$(params.model-name)"
+        MODEL_ID="$(params.model-id)"
+        TARGET="$(params.target-url)"
+        SCHEME="$(params.target-scheme)"
+        # 端點來源：pipeline（由上游 deploy-model 帶入）或 auto:*（本 Task 自己解析）
+        EP_SRC=""; [ -n "$TARGET" ] && EP_SRC="pipeline"
+        MODEL_NS="$(params.model-namespace)"
+        EVALHUB="$(params.evalhub-url)"
+        TOKEN_SECRET="$(params.evalhub-token-secret)"
+        TENANT="$(params.tenant-ns)"
+        PROVIDER="$(params.provider-id)"
+        BENCH_ID="$(params.benchmark-id)"
+        PROFILE="$(params.profile)"
+        RATE="$(params.rate)"
+        MAX_SEC="$(params.max-seconds)"
+        MAX_REQ="$(params.max-requests)"
+        PROCESSOR="$(params.processor)"
+        AUTH_SECRET="$(params.model-auth-secret)"
+        TIMEOUT_MIN="$(params.timeout-minutes)"
+        CANCEL_ON_TIMEOUT="$(params.cancel-on-timeout)"
+        POLL="$(params.poll-seconds)"
+        INSECURE="$(params.insecure-tls)"
+        REQUIRED="$(params.benchmark-required)"
+        BUCKET="$(params.bucket)"
+        PREFIX="$(params.prefix)"
+        SEC_NS="$(params.s3-secret-ns)"
+        SEC_NAME="$(params.s3-secret-name)"
+        RUN="$(params.run-id)"
+        RUN="${RUN:-unknown-run}"
+        mkdir -p "$MC_CONFIG_DIR" "$ART"
+
+        # 從 JSON 取字串 / 數字
+        jstr() { grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$2" 2>/dev/null | head -1 | sed 's/.*:[[:space:]]*"//; s/"$//'; }
+        jnum() { grep -o "\"$1\"[[:space:]]*:[[:space:]]*[-0-9.eE+]*" "$2" 2>/dev/null | head -1 | sed 's/.*:[[:space:]]*//'; }
+
+        STATE="error"; JOB_ID=""; TPS=""; RPS=""; TTFT=""; ITL=""; URI="pending"; REASON=""
+        DETECTED="http"      # 由 Service 的 appProtocol / port name 推導
+
+        finish() {  # 寫結果 + 摘要，最後決定 exit code
+          [ -z "$TPS" ] && TPS=0
+          [ -z "$RPS" ] && RPS=0
+          [ -z "$TTFT" ] && TTFT=0
+          [ -z "$ITL" ] && ITL=0
+          # 「跑完但全 0」是最容易誤讀的結果：狀態看起來成功，數字卻沒有意義。
+          # 留一句可判讀的 reason，否則半年後只會看到 state=completed / tps=0。
+          if [ "$STATE" = "completed" ] && [ "$TPS" = "0" ] && [ "$RPS" = "0" ] && [ -z "$REASON" ]; then
+            REASON="評測完成但指標全為 0（0 個完成請求）→ 多半是 model id 或 request-type 與推理端不符，看 adapter 日誌"
+            echo "WARN: $REASON" >&2
+          fi
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.benchmark/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"model_id\": \"$MODEL_ID\","
+            echo "  \"target_url\": \"$TARGET\","
+            echo "  \"provider\": \"$PROVIDER\","
+            echo "  \"benchmark_id\": \"$BENCH_ID\","
+            echo "  \"profile\": \"$PROFILE\","
+            echo "  \"rate\": \"$RATE\","
+            echo "  \"max_seconds\": \"$MAX_SEC\","
+            echo "  \"max_requests\": \"$MAX_REQ\","
+            echo "  \"processor\": \"$PROCESSOR\","
+            echo "  \"auth_secret\": \"$AUTH_SECRET\","
+            echo "  \"job_id\": \"$JOB_ID\","
+            echo "  \"state\": \"$STATE\","
+            echo "  \"reason\": \"$REASON\","
+            echo "  \"output_tokens_per_second\": \"$TPS\","
+            echo "  \"requests_per_second\": \"$RPS\","
+            echo "  \"mean_ttft_ms\": \"$TTFT\","
+            echo "  \"mean_itl_ms\": \"$ITL\","
+            echo "  \"report_uri\": \"$URI\","
+            echo "  \"generated_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/benchmark.json"
+
+          printf '%s' "$JOB_ID" > "$(results.job-id.path)"
+          printf '%s' "$STATE" > "$(results.state.path)"
+          printf '%s' "$TPS" > "$(results.output-tps.path)"
+          printf '%s' "$RPS" > "$(results.requests-per-sec.path)"
+          printf '%s' "$TTFT" > "$(results.mean-ttft-ms.path)"
+          printf '%s' "$ITL" > "$(results.mean-itl-ms.path)"
+          printf '%s' "$URI" > "$(results.report-uri.path)"
+          # 端點來源要留證：同樣是 38 tps，打沙箱橋與打對外網關的數字不可比
+          printf '%s' "${EP_SRC:-unknown}" > "$(results.endpoint-source.path)"
+
+          echo "== benchmark 摘要 =="
+          echo "  model=$MODEL state=$STATE job=${JOB_ID:-（無）}"
+          echo "  tps=${TPS} rps=${RPS} ttft_ms=${TTFT} itl_ms=${ITL}"
+          if [ "$URI" = "pending" ]; then
+            echo "  report=（待 upload-report step 上傳後回填）"
+          else
+            echo "  report=$URI"
+          fi
+          [ -n "$REASON" ] && echo "  reason=$REASON" >&2
+
+          if [ "$REQUIRED" = "true" ] && [ "$STATE" != "completed" ]; then
+            echo "ERROR: benchmark-required=true 且 state=$STATE → 視為失敗" >&2
+            # 這個分支後面的 upload step 不會執行 → 先把自己標成 skipped，別留 pending
+            printf 'skipped' > "$(results.report-uri.path)"
+            sed -i 's#"report_uri": "pending"#"report_uri": "skipped"#' "$ART/benchmark.json" 2>/dev/null || true
+            exit 1
+          fi
+          if [ "$STATE" != "completed" ]; then
+            echo "WARN: benchmark 未完成（state=$STATE）→ 非阻斷模式，Pipeline 繼續" >&2
+          fi
+          exit 0
+        }
+
+        echo "== EvalHub / GuideLLM：$MODEL =="
+
+        # ── 1. 受測端點 ───────────────────────────────────────────────
+        if [ -z "$TARGET" ]; then
+          if [ -z "$MODEL_NS" ]; then
+            STATE="error"; REASON="target-url 與 model-namespace 皆為空，無法解析端點"; finish
+          fi
+          # ① 沙箱明文橋優先：與 deploy-model 的 url-preference=bridge 對齊。
+          #    少了這一步，評測會自己挑到 TLS Service，而 EvalHub 的 guidellm 驗不了
+          #    service-ca 憑證 → job 卡到 provider 逾時（GATE2 在 2026-11-17 已踩過）。
+          if oc get svc "${MODEL}-http-bridge" -n "$MODEL_NS" >/dev/null 2>&1; then
+            TARGET="http://${MODEL}-http-bridge.${MODEL_NS}.svc.cluster.local:8080"
+            EP_SRC="auto:bridge"
+            echo "  端點 : $TARGET（沙箱明文橋，對應 url-preference=bridge）"
+          fi
+
+          # ② status.address.url（KServe 的「叢集內」位址）：
+          #   status.url 常是 MaaS Gateway 的對外路由（如 https://maas.<domain>/<ns>/<model>），
+          #   走那裡需要 API key（Authorino），壓測會 401；而 address.url 是 Service，
+          #   跨 Pod 直連、不需要對外憑證。2026-11-06 實測踩到「解析到 maas gateway」。
+          ADDR="$(oc get llminferenceservice "$MODEL" -n "$MODEL_NS" -o jsonpath='{.status.address.url}' 2>/dev/null || true)"
+          EXT="$(oc get llminferenceservice "$MODEL" -n "$MODEL_NS" -o jsonpath='{.status.url}' 2>/dev/null || true)"
+          if [ -z "$TARGET" ] && [ -n "$ADDR" ]; then
+            TARGET="$ADDR"
+            EP_SRC="auto:address"
+            echo "  端點 : $TARGET（cluster-local: status.address.url）"
+          fi
+
+          # ② LLMInferenceService 常常沒有 status.address.url（實測 2026-11-06 為空）
+          #    → 往同 namespace 找名稱含模型名的 Service（KServe 慣例：
+          #      <model>-kserve-workload-svc / <model>-predictor），優先 workload/predictor
+          if [ -z "$TARGET" ]; then
+            # 一併取 appProtocol 與 port name：KServe/llm-d 的 workload Service 常是
+            # appProtocol=https（實測 2026-11-06：opt-125m-sim-kserve-workload-svc 8000/https），
+            # 用 http:// 打會得到 "Empty reply from server"。
+            SVCS="$(oc get svc -n "$MODEL_NS" -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.ports[0].port}{" "}{.spec.ports[0].appProtocol}{" "}{.spec.ports[0].name}{"\n"}{end}' 2>/dev/null | grep -E "^${MODEL}([.-]|$)" || true)"
+            if [ -n "$SVCS" ]; then
+              PICK="$(printf '%s\n' "$SVCS" | grep -E 'workload-svc' | head -1 || true)"
+              [ -z "$PICK" ] && PICK="$(printf '%s\n' "$SVCS" | grep -E 'predictor' | head -1 || true)"
+              [ -z "$PICK" ] && PICK="$(printf '%s\n' "$SVCS" | head -1)"
+              sname="$(printf '%s' "$PICK" | awk '{print $1}')"
+              sport="$(printf '%s' "$PICK" | awk '{print $2}')"
+              sproto="$(printf '%s' "$PICK" | awk '{print $3}')"
+              sname_port="$(printf '%s' "$PICK" | awk '{print $4}')"
+              case "${sproto}${sname_port}" in
+                *https*|*HTTPS*) DETECTED="https" ;;
+              esac
+              TARGET="${DETECTED}://${sname}.${MODEL_NS}.svc.cluster.local:${sport}"
+              EP_SRC="auto:service"
+              echo "  端點 : $TARGET（cluster-local: Service ${sname}，appProtocol=${sproto:-未設定}）"
+            fi
+          fi
+
+          # ③ 都沒有才退回對外 URL（MaaS Gateway），並警告需要 API key
+          if [ -z "$TARGET" ] && [ -n "$EXT" ]; then
+            TARGET="$EXT"
+            EP_SRC="auto:external"
+            echo "  端點 : $TARGET（status.url）"
+            echo "WARN: 這是對外路由（可能是 MaaS Gateway），壓測需要 API key，且數字會含 gateway 開銷；" >&2
+            echo "      建議：oc get svc -n $MODEL_NS 找 Service 後用 target-url 指定" >&2
+          fi
+
+          if [ -z "$TARGET" ]; then
+            STATE="error"
+            REASON="解析不到 $MODEL_NS/$MODEL 的端點（address.url 為空、找不到同名 Service、也沒有 status.url）"
+            echo "  提示：oc get svc -n $MODEL_NS 找 Service，然後用 target-url 指定" >&2
+            finish
+          fi
+        fi
+        echo "  端點來源 : ${EP_SRC:-unknown}"
+        # 自己解析端點時要出聲：url-preference 在這裡不生效，可能與 GATE2 打到不同端點
+        case "$EP_SRC" in
+          auto:*)
+            echo "WARN: 端點由 Task 自行解析（$EP_SRC）→ 建議 Pipeline 傳 target-url=\$(deploy-model.results.model-url)" >&2
+            echo "      否則 url-preference（bridge/cluster/external）在此不生效，評測數字可能與紅隊不是同一個端點" >&2 ;;
+        esac
+
+        # 明確給的 target-url 可能沒帶 scheme → 用 target-scheme，其次用偵測值
+        case "$TARGET" in
+          http://*|https://*) : ;;
+          *)
+            USE_SCHEME="${SCHEME:-$DETECTED}"
+            TARGET="${USE_SCHEME}://${TARGET}"
+            echo "  端點 : 補上 scheme → $TARGET"
+            ;;
+        esac
+
+        case "$TARGET" in
+          */v1) : ;;
+          *) TARGET="${TARGET%/}/v1" ;;
+        esac
+
+        # ── 2. EvalHub 位址與憑證 ────────────────────────────────────
+        if [ -z "$EVALHUB" ]; then
+          STATE="error"; REASON="evalhub-url 未設定"; finish
+        fi
+        case "$EVALHUB" in
+          http://*|https://*) BASE="${EVALHUB%/}/api/v1/evaluations" ;;
+          *) BASE="https://${EVALHUB%/}/api/v1/evaluations" ;;
+        esac
+
+        TOKEN=""
+        if [ -n "$TOKEN_SECRET" ]; then
+          tns="${TOKEN_SECRET%%/*}"; tname="${TOKEN_SECRET##*/}"
+          TOKEN="$(oc get secret "$tname" -n "$tns" -o jsonpath='{.data.token}' 2>"$ART/token-get.err" | base64 -d || true)"
+          if [ -z "$TOKEN" ]; then
+            echo "ERROR: 取不到 token（$TOKEN_SECRET，需 key=token）" >&2
+            # 區分「Secret 不存在」與「SA 沒權限」——後者 2026-11-06 實測踩過
+            if grep -qi 'forbidden' "$ART/token-get.err" 2>/dev/null; then
+              echo "  原因：RBAC forbidden（Secret 存在但 pipeline-runner 不能讀）" >&2
+              echo "  解法：oc apply -f rbac-eval.yaml（允許讀 modelops-pipelines/evalhub-token）" >&2
+              REASON="RBAC forbidden：無法讀取 Secret $TOKEN_SECRET（套 rbac-eval.yaml）"
+            else
+              sed 's/^/  /' "$ART/token-get.err" >&2 || true
+              REASON="取不到 token（Secret $TOKEN_SECRET，key=token）"
+            fi
+            finish
+          fi
+        else
+          TOKEN="$(oc whoami -t 2>/dev/null || true)"
+          echo "WARN: 未指定 evalhub-token-secret → 使用 SA token（若 EvalHub 要求使用者 OAuth 會 401）" >&2
+        fi
+
+        CURL_OPTS=(-sS -m 30)
+        [ "$INSECURE" = "true" ] && CURL_OPTS+=(-k)
+
+        echo "  EvalHub : $BASE（tenant=$TENANT, provider=$PROVIDER）"
+
+        # ── 2.4 受測端認得的模型 id（API 的 model 欄位）──────────────
+        # 2026-11-06 實測：KServe 資源叫 opt-125m-sim，但模型自稱 facebook/opt-125m；
+        # 送錯名字推理端會回「The model `opt-125m-sim` does not exist.」
+        if [ -n "$AUTH_SECRET" ]; then
+          # 受測端需要認證時不做 /v1/models 探測：那需要 api-key，而 Task 無權讀 Secret
+          # （實測 2026-11-10：pipeline-runner 對 evalhub/llama32-upstream-key 是 no）。
+          # 認證由 EvalHub sidecar 依 model.auth.secret_ref 注入，Task 只負責把名字送出去。
+          if [ -z "$MODEL_ID" ] || [ "$MODEL_ID" = "auto" ]; then
+            STATE="error"
+            REASON="model-auth-secret 已設定但 model-id=auto：Task 無權讀 Secret 探測 /v1/models，請明確指定 model-id（如 llama32-fp8）"
+            echo "ERROR: $REASON" >&2
+            finish
+          fi
+          echo "  模型 id     : $MODEL_ID（參數指定；有 auth 故不探測 /v1/models）"
+        elif [ "$MODEL_ID" = "auto" ] || [ -z "$MODEL_ID" ]; then
+          # 三次重試：KServe 滾動更新／橋剛重建時，第一次探測常拿到 000／timeout，
+          # 單次探測會把它誤判成「端點不可用」，接著用錯的 model id 去壓測（2026-11-19 實測）。
+          for attempt in 1 2 3; do
+            if ! mcode="$(curl "${CURL_OPTS[@]}" -o "$ART/model-list.json" -w '%{http_code}' \
+                            "${TARGET%/}/models" 2>"$ART/model-list.err")"; then
+              mcode=000
+            fi
+            [ "$mcode" = "200" ] && break
+            if [ "$attempt" -lt 3 ]; then
+              echo "  /v1/models 探測失敗（HTTP $mcode，第 $attempt/3 次）→ 5s 後重試" >&2
+              sleep 5
+            fi
+          done
+          if [ "$mcode" = "200" ]; then
+            detected="$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' "$ART/model-list.json" | head -1 \
+                          | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//')"
+            MODEL_ID="${detected:-$MODEL}"
+            echo "  模型 id     : $MODEL_ID（由 ${TARGET%/}/models 取得）"
+          else
+            # 不再「沿用 model-name」硬上：推理端認的是模型自稱的 id，
+            # 送錯名字時 guidellm 仍會把請求發完，但全部 404 → 指標全 0、看起來像「跑完了」。
+            # 2026-11-19 實測就是這樣（bundle 的 benchmark.state=completed 但所有指標 0）。
+            STATE="error"
+            REASON="查不到 /v1/models（HTTP $mcode，已重試 3 次）→ 無法確認模型自稱 id；不提交評測（用錯 id 只會得到全 0 數字）"
+            echo "ERROR: $REASON" >&2
+            sed 's/^/  /' "$ART/model-list.err" >&2 || true
+            echo "  解法：確認 ${TARGET%/}/models 可用，或明確指定 model-id（例：model-id: facebook/opt-125m）" >&2
+            finish
+          fi
+        else
+          echo "  模型 id     : $MODEL_ID（由參數指定）"
+        fi
+
+        # ── 2.5 benchmark id 解析（auto）─────────────────────────────
+        # 2026-11-06 實測：benchmarks[].id 必須是 EvalHub 已註冊的 benchmark id；
+        # 傳 provider 名（guidellm）會回 400「The benchmark with id 'guidellm' does not exist.」
+        BENCH_IDS=""
+        if [ "$BENCH_ID" = "auto" ] || [ -z "$BENCH_ID" ]; then
+          # 端點名稱各版本不一致（實測 /benchmarks 是 404）→ 逐一探測，取第一個 200
+          for path in "/benchmarks" "/benchmarks/" "/providers" "/providers/"; do
+            if ! bcode="$(curl "${CURL_OPTS[@]}" -o "$ART/evalhub-benchmarks.json" -w '%{http_code}' \
+                            "$BASE$path" \
+                            -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $TENANT" \
+                            2>"$ART/evalhub-benchmarks.err")"; then
+              bcode=000
+            fi
+            [ "$bcode" = "200" ] && { echo "  benchmark 清單來源  : $BASE$path"; break; }
+          done
+          if [ "$bcode" = "200" ]; then
+            BENCH_IDS="$(grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' "$ART/evalhub-benchmarks.json" \
+                          | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//' | sort -u | tr '\n' ' ')"
+            echo "  可用 benchmark id   : ${BENCH_IDS:-（空）}"
+            pick=""
+            for want in "$PROFILE" constant guidellm; do
+              for id in $BENCH_IDS; do
+                if [ "$id" = "$want" ]; then pick="$id"; break; fi
+              done
+              [ -n "$pick" ] && break
+            done
+            [ -z "$pick" ] && pick="$(printf '%s' "$BENCH_IDS" | awk '{print $1}')"
+            BENCH_ID="${pick:-constant}"
+            echo "  選定 benchmark id   : $BENCH_ID"
+          else
+            # 查不到清單時不能把 "auto" 當 id 送出去（會被 400）
+            BENCH_ID="constant"
+            echo "WARN: 查不到 benchmark 清單（最後 HTTP $bcode）→ 退回常見 id \"$BENCH_ID\"" >&2
+            echo "      若要精確控制，先手動查 EvalHub 的 benchmark 清單再指定 benchmark-id" >&2
+          fi
+        else
+          echo "  benchmark id        : $BENCH_ID（由參數指定）"
+        fi
+
+        # ── 3. 提交 job（JSON 由 printf 組，值都是簡單字串/數字）──────
+        # ⚠️ 2026-11-10 實測：參數要放 benchmarks[].parameters，不是 config。
+        #    用 config 會被靜默忽略 → adapter 一律跑 --profile sweep（10 段、>20 分鐘）。
+        AUTH_JSON=""
+        [ -n "$AUTH_SECRET" ] && AUTH_JSON="$(printf ',"auth":{"secret_ref":"%s"}' "$AUTH_SECRET")"
+        PARAMS="$(printf '"profile":"%s","rate":%s,"max_seconds":%s,"max_requests":%s' \
+          "$PROFILE" "$RATE" "$MAX_SEC" "$MAX_REQ")"
+        [ -n "$PROCESSOR" ] && PARAMS="$PARAMS$(printf ',"processor":"%s"' "$PROCESSOR")"
+        PAYLOAD="$(printf '{"name":"%s-guidellm-bench","model":{"url":"%s","name":"%s"%s},"benchmarks":[{"id":"%s","provider_id":"%s","parameters":{%s}}]}' \
+          "$MODEL" "$TARGET" "$MODEL_ID" "$AUTH_JSON" "$BENCH_ID" "$PROVIDER" "$PARAMS")"
+
+        if ! CODE="$(curl "${CURL_OPTS[@]}" -o "$ART/evalhub-submit.json" -w '%{http_code}' \
+                        -X POST "$BASE/jobs" \
+                        -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $TENANT" \
+                        -H 'Content-Type: application/json' -d "$PAYLOAD" 2>"$ART/evalhub-submit.err")"; then
+          CODE=000
+        fi
+        case "$CODE" in
+          200|201|202) : ;;
+          *)
+            STATE="error"
+            REASON="提交失敗 HTTP $CODE"
+            echo "ERROR: 提交 EvalHub job 失敗（HTTP $CODE）" >&2
+            if [ "$CODE" = "000" ]; then
+              echo "  提示：連不上 EvalHub。同叢集可直接用 Service DNS，但 URL 必須帶 scheme 與 port：" >&2
+              echo "        https://evalhub.evalhub.svc.cluster.local:8443（自簽憑證靠 insecure-tls=true）" >&2
+              sed 's/^/    /' "$ART/evalhub-submit.err" >&2 || true
+            elif grep -q 'does not exist' "$ART/evalhub-submit.json" 2>/dev/null; then
+              echo "  EvalHub 說資源不存在（多半是 benchmark id 或 provider id 不對）：" >&2
+              head -c 500 "$ART/evalhub-submit.json" >&2; echo >&2
+              [ -n "$BENCH_IDS" ] && echo "  可用 benchmark id：$BENCH_IDS" >&2
+              echo "  → 用 params.benchmark-id 指定，或設 auto 讓 Task 向 /benchmarks 自動挑" >&2
+            else
+              head -c 500 "$ART/evalhub-submit.json" >&2 2>/dev/null || true; echo >&2
+              sed 's/^/    /' "$ART/evalhub-submit.err" >&2 || true
+            fi
+            finish ;;
+        esac
+
+        JOB_ID="$(jstr id "$ART/evalhub-submit.json")"
+        [ -z "$JOB_ID" ] && JOB_ID="$(jstr job_id "$ART/evalhub-submit.json")"
+        [ -z "$JOB_ID" ] && JOB_ID="$(jstr jobId "$ART/evalhub-submit.json")"
+        if [ -z "$JOB_ID" ]; then
+          STATE="error"; REASON="EvalHub 回應沒有 job id"; finish
+        fi
+        echo "  提交成功：job=$JOB_ID（HTTP $CODE）"
+        echo "  開始輪詢：每 ${POLL}s 一次，上限 ${TIMEOUT_MIN} 分鐘（GuideLLM sweep 可能需數分鐘）"
+
+        # ── 4. 輪詢（首輪不 sleep，避免白等一個 poll）────────────────
+        deadline=$(( $(date -u +%s) + TIMEOUT_MIN * 60 ))
+        while :; do
+          if ! CODE="$(curl "${CURL_OPTS[@]}" -o "$ART/evalhub-job.json" -w '%{http_code}' \
+                          "$BASE/jobs/$JOB_ID" \
+                          -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $TENANT" \
+                          2>"$ART/evalhub-poll.err")"; then
+            CODE=000
+          fi
+          S=""; PH=""
+          if [ "$CODE" = "200" ]; then
+            S="$(jstr state "$ART/evalhub-job.json")"
+            PH="$(jstr phase "$ART/evalhub-job.json")"
+            case "${S:-}" in
+              completed|failed|cancelled|error) STATE="$S"; break ;;
+            esac
+          else
+            echo "WARN: 查詢 job 失敗（HTTP $CODE），繼續輪詢" >&2
+          fi
+          now="$(date -u +%s)"
+          remain=$(( deadline - now ))
+          # 一定要印：否則看起來像卡住（2026-11-06 實測被問過「後面沒輸出正常嗎」）
+          # phase 來自 EvalHub（pending / running_evaluation…），是目前唯一可得的階段資訊
+          echo "  $(date -u +%H:%M:%S) job=$JOB_ID state=${S:-unknown} phase=${PH:-n/a}（剩餘 ${remain}s）"
+          if [ "$now" -ge "$deadline" ]; then
+            STATE="timeout"; REASON="超過 ${TIMEOUT_MIN} 分鐘未完成"
+            echo "  job 最後狀態：${S:-unknown}（詳見 evalhub-job.json）" >&2
+            # 2026-11-10 實測教訓：adapter 映像 6.6GB，啟動可能數分鐘；
+            # 若在 adapter 上報前就 DELETE，它之後每個 status event 都會 409
+            # （"The job ... can not be running because it is 'cancelled'"），整輪白跑。
+            # 所以預設「不取消」，只留 job id 讓人接手。
+            if [ "$CANCEL_ON_TIMEOUT" = "true" ]; then
+              # 取消用 DELETE /jobs/{id}（soft delete → cancelled，紀錄保留）；
+              # 不是 POST /jobs/{id}/cancel（該路徑不存在，會回 404）。
+              if curl "${CURL_OPTS[@]}" -o /dev/null -X DELETE "$BASE/jobs/$JOB_ID" \
+                     -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $TENANT" >/dev/null 2>&1; then
+                echo "  已送出取消請求（DELETE /jobs/$JOB_ID）"
+              else
+                echo "WARN: 取消請求失敗（job=$JOB_ID）→ 手動：curl -X DELETE {evalhub}/api/v1/evaluations/jobs/$JOB_ID" >&2
+              fi
+            else
+              echo "  不自動取消（cancel-on-timeout=false）。job=$JOB_ID 仍在跑，可繼續觀察："
+              echo "    scripts/Pipeline/eval-job-status.sh ${JOB_ID:0:8}"
+              echo "  確定不要這次結果再取消：curl -X DELETE $BASE/jobs/$JOB_ID -H 'Authorization: Bearer …'"
+            fi
+            break
+          fi
+          sleep "$POLL"
+        done
+
+        # ── 5. 取指標（欄位名做雙鍵名兜底，取不到就 0 並保留 state）────
+        TPS="$(jnum output_tokens_per_second "$ART/evalhub-job.json")"
+        [ -z "$TPS" ] && TPS="$(jnum output_tps "$ART/evalhub-job.json")"
+        RPS="$(jnum requests_per_second "$ART/evalhub-job.json")"
+        [ -z "$RPS" ] && RPS="$(jnum rps "$ART/evalhub-job.json")"
+        TTFT="$(jnum mean_ttft_ms "$ART/evalhub-job.json")"
+        [ -z "$TTFT" ] && TTFT="$(jnum mean_ttft "$ART/evalhub-job.json")"
+        # ITL（inter-token latency）：EvalHub 的 guidellm 結果有，但舊版沒抓；容量分析常用
+        ITL="$(jnum mean_itl_ms "$ART/evalhub-job.json")"
+        [ -z "$ITL" ] && ITL="$(jnum mean_itl "$ART/evalhub-job.json")"
+
+        if [ -z "$TPS" ] && [ "$STATE" = "completed" ]; then
+          REASON="job 完成但取不到指標欄位（EvalHub schema 可能變更）"
+          echo "WARN: $REASON" >&2
+        fi
+
+        # ── 6. 準備 S3 憑證（真正上傳在下一個 step）──────────────────
+        # ⚠️ 本 step 用的 ose-cli 映像「沒有 mc」（2026-11-06 實測：mc: command not found）。
+        #    所以這裡只把憑證寫成 0600 的 env 檔，上傳交給下一步的 tools 映像。
+        KEY="$PREFIX/$MODEL/$RUN"
+        ENVF="$ART/s3.env.bench"
+        : > "$ENVF"; chmod 600 "$ENVF" 2>/dev/null || true
+        creds_ok=true
+        for k in AWS_S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+          v="$(oc get secret "$SEC_NAME" -n "$SEC_NS" -o jsonpath="{.data.$k}" 2>/dev/null | base64 -d || true)"
+          if [ -z "$v" ]; then
+            creds_ok=false
+            echo "WARN: 取不到 $k（Secret $SEC_NS/$SEC_NAME）→ 報告只留在 workspace" >&2
+            break
+          fi
+          printf '%s=%q\n' "$k" "$v" >> "$ENVF"
+        done
+        if [ "$creds_ok" = "true" ]; then
+          printf 'ready' > "$ART/s3-status"
+          echo "  憑證 : 已備妥（上傳由 upload-report step 執行，image 才有 mc）"
+        else
+          printf 'skip' > "$ART/s3-status"
+        fi
+
+        finish
+
+    # ── 第二個 step：上傳（ose-cli 沒有 mc，改用 rhtw/tools）──────────
+    # 與 compliance-scan 的 upload-report 同一個映像與 MC_CONFIG_DIR 修正。
+    # 非阻斷：上傳失敗只把 report-uri 記為 skipped，不讓 Task 失敗。
+    - name: upload-report
+      image: quay.io/rhtw/tools:1.2.0
+      env:
+        - name: MC_CONFIG_DIR
+          value: $(workspaces.artifacts.path)/mc
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        MODEL="$(params.model-name)"
+        RUN="$(params.run-id)"
+        BUCKET="$(params.bucket)"
+        PREFIX="$(params.prefix)"
+        RUN="${RUN:-unknown-run}"
+        mkdir -p "$MC_CONFIG_DIR" "$ART"
+        KEY="$PREFIX/$MODEL/$RUN"
+        URI="s3://$BUCKET/$KEY/"
+
+        skip() {  # <reason>
+          echo "WARN: $1 → 報告只留在 workspace（report-uri=skipped）" >&2
+          # pending 或已寫入的 s3:// 都要還原成 skipped，避免 JSON 宣稱有上傳
+          sed -i -e 's#"report_uri": "pending"#"report_uri": "skipped"#' \
+                 -e 's#"report_uri": "s3://[^"]*"#"report_uri": "skipped"#' \
+                 "$ART/benchmark.json" 2>/dev/null || true
+          printf 'skipped' > "$(results.report-uri.path)"
+          exit 0
+        }
+
+        if [ "$(cat "$ART/s3-status" 2>/dev/null || echo skip)" != "ready" ]; then
+          skip "沒有可用的 S3 憑證"
+        fi
+        [ -s "$ART/s3.env.bench" ] || skip "s3.env.bench 不存在或為空"
+
+        # shellcheck disable=SC1090
+        source "$ART/s3.env.bench"
+        # ⚠️ alias 名稱必須與下面路徑一致（2026-11-06 實測：alias 設成 b 卻用 s3/… → cp 全部失敗）
+        if ! mc alias set s3 "$AWS_S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" --api S3v4 \
+             > "$ART/mc-alias-bench.log" 2>&1; then
+          echo "  mc alias 失敗：$(tail -2 "$ART/mc-alias-bench.log" | tr '\n' ' ')" >&2
+          skip "S3 不可用（endpoint=$AWS_S3_ENDPOINT）"
+        fi
+        echo "  S3   : $AWS_S3_ENDPOINT（alias 設定成功）"
+        mc mb --ignore-existing "s3/$BUCKET" >/dev/null 2>&1 || true
+
+        # 先把 JSON 裡的 report_uri 從 pending 換成實際位置，再上傳
+        sed -i "s#\"report_uri\": \"pending\"#\"report_uri\": \"$URI\"#" "$ART/benchmark.json" 2>/dev/null || true
+
+        ok=0
+        for f in benchmark.json evalhub-job.json; do
+          [ -f "$ART/$f" ] || continue
+          if cp_err="$(mc cp "$ART/$f" "s3/$BUCKET/$KEY/$f" 2>&1)"; then
+            ok=$((ok + 1))
+          else
+            echo "WARN: 上傳 $f 失敗：$cp_err" >&2
+          fi
+        done
+
+        if [ "$ok" -gt 0 ]; then
+          printf '%s' "$URI" > "$(results.report-uri.path)"
+          echo "  上傳 : $ok 個檔案 → $URI"
+        else
+          skip "mc cp 全部失敗"
+        fi

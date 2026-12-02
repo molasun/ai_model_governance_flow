@@ -1,0 +1,348 @@
+# register-model —— Phase 2 切片 D（#13）：把 staging 的結果寫回 Model Registry
+#
+# 目標：在 Registry 留下「這個模型為什麼可以上線」的完整軌跡：
+#   掃描報告（GATE1）、紅隊證據（GATE2）、基準測試（切片 C）、審批（人/時間/決策）。
+#
+# ⚠️ 狀態用語：這版 Registry（v1alpha3）的 model version 只有 `LIVE` / `ARCHIVED`，
+#    **沒有** `PRODUCTION-READY`。所以狀態一律 `LIVE`，「通過了哪些 Gate」寫在
+#    `description`（`gate=… approval=… benchmark_state=…`）。PLAN.md 的措辭是設計語彙。
+#
+# 三個刻意的設計：
+#   1. **數字從 workspace 檔案讀，不吃 upstream results**：
+#      benchmark 帶 `when`，被跳過時它的 results 不存在；Task 之間傳 result 會在
+#      該 Task 未執行時整段被跳過（README 已知坑 #4）。改用 `benchmark.json`。
+#   2. **Registry 不可用時降級為 shadow，而不是讓 pipeline 失敗**：
+#      先把同一份記錄寫進本 run 的審計包（`registry-record.json`，由 finally 上傳），
+#      等 Registry 就緒再回填。`required=true` 時才硬失敗（給正式環境用）。
+#   3. **冪等鍵 = model-name + version(=run-id)**：
+#      重跑同一條 run 只會更新那一筆，不會產生第二個 model version。
+#
+# ⚠️ 這是**記錄**，不是門禁：「能不能上線」的真正依據仍是各階段 Gate，
+#    本 Task 只負責把「已經發生的判定」寫進 Registry，避免 Registry 成為第二個真相來源。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: register-model
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 把 Phase 1/2 的證據寫回 Model Registry（不可用時降級為審計包內的 shadow 記錄）
+  workspaces:
+    - name: artifacts
+      description: 讀 benchmark.json、寫 registry-record.json（finally 會一併上傳）
+  params:
+    - name: model-name
+      type: string
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: run-id
+      type: string
+      default: $(context.pipelineRun.name)
+    - name: model-version
+      type: string
+      default: ""
+      description: Registry 的 version 名稱；空 = 用 run-id（每條 run 一筆，可追溯）
+    - name: registry-url
+      type: string
+      default: https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io
+      description: >-
+        Model Registry REST base URL。**必須走 Route，不能走 Service DNS**：
+        rhoai-model-registries 的 NetworkPolicy（user-registry-https-route）只放行 router，
+        從其他命名空間直連 ClusterIP 會 Connection timed out（2026-11-19 實測 HTTP 000）。
+    - name: registry-token-secret
+      type: string
+      default: modelops-pipelines/evalhub-token
+      description: >-
+        namespace/secret-name（key=token）。走 Route 時**必填**：Route 的 kube-rbac-proxy
+        會做 SubjectAccessReview（匿名 401、帶 token 200，2026-11-19 實測）。
+        這個 token 與 EvalHub 用的同一把（使用者 OAuth，約 24h），換一次兩邊都生效。
+    - name: phase1-run-id
+      type: string
+      default: ""
+      description: >-
+        對應的 Phase 1 run（批准那次）。有值時會把 Phase 1 的 bundle URI 一起記進 Registry，
+        讓「掃描 → 紅隊 → 批准 → 評測」四段證據可從 Registry 一路追回去。
+    - name: gate-result
+      type: string
+      default: ""
+      description: 通常由 verify-handoff 從 handoff.json 取得（取不到才用 fallback）
+    - name: approval-decision
+      type: string
+      default: ""
+      description: 同上
+    - name: gate-result-fallback
+      type: string
+      default: ""
+      description: 沒有交接檔時的備援值（示範/離線環境；正式環境應讓 verify-handoff 擋下）
+    - name: approval-decision-fallback
+      type: string
+      default: ""
+      description: 同上
+    - name: phase1-verified
+      type: string
+      default: ""
+      description: verify-handoff 的結果（true/false）；寫進記錄讓「有沒有驗過」可追溯
+    - name: approval-approver
+      type: string
+      default: ""
+      description: 審批人（auto-approve = 測試捷徑）；寫進記錄，避免「自動批准」看起來像人批准
+    - name: insecure-tls
+      type: string
+      default: "true"
+    - name: required
+      type: string
+      default: "false"
+      description: true = Registry 寫不進去就讓 Task 失敗；false = 降級為 shadow 記錄
+  results:
+    - name: registry-status
+      description: registered / updated / shadow / skipped / failed
+    - name: registry-model-id
+      description: Registry 的 registeredModel id（shadow 時為空）
+    - name: registry-uri
+      description: 條目 URI 或 shadow 記錄路徑
+  steps:
+    - name: register
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: P_MODEL
+          value: $(params.model-name)
+        - name: P_NS
+          value: $(params.model-namespace)
+        - name: P_RUN
+          value: $(params.run-id)
+        - name: P_VERSION
+          value: $(params.model-version)
+        - name: P_REG_URL
+          value: $(params.registry-url)
+        - name: P_REG_TOKEN_SECRET
+          value: $(params.registry-token-secret)
+        - name: P_PHASE1_RUN
+          value: $(params.phase1-run-id)
+        - name: P_GATE
+          value: $(params.gate-result)
+        - name: P_APPROVAL
+          value: $(params.approval-decision)
+        - name: P_GATE_FB
+          value: $(params.gate-result-fallback)
+        - name: P_APPROVAL_FB
+          value: $(params.approval-decision-fallback)
+        - name: P_P1_VERIFIED
+          value: $(params.phase1-verified)
+        - name: P_APPROVER
+          value: $(params.approval-approver)
+        - name: P_INSECURE
+          value: $(params.insecure-tls)
+        - name: P_REQUIRED
+          value: $(params.required)
+      script: |
+        #!/bin/bash
+        # 不用 set -e：降級路徑必須先把 registry-record.json 寫好再收尾，
+        # 否則「為什麼沒寫進 Registry」在審計包裡看不到。
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        MODEL="$P_MODEL"
+        NS="$P_NS"
+        RUN="$P_RUN"
+        VERSION="${P_VERSION:-$RUN}"
+        REG="${P_REG_URL%/}"
+        REG_TOKEN_SECRET="$P_REG_TOKEN_SECRET"
+        P1_RUN="$P_PHASE1_RUN"
+        # 優先順序：handoff 校驗結果（verify-handoff）→ 手動 fallback → n/a
+        GATE="${P_GATE:-${P_GATE_FB:-n/a}}"
+        APPROVAL="${P_APPROVAL:-${P_APPROVAL_FB:-n/a}}"
+        P1_VERIFIED="${P_P1_VERIFIED:-}"
+        APPROVER_REF="${P_APPROVER:-}"
+        REQUIRED="$P_REQUIRED"
+        mkdir -p "$ART"
+        REC="$ART/registry-record.json"
+        API="$REG/api/model_registry/v1alpha3"
+
+        json_get() {
+          printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 \
+            | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'
+        }
+
+        # 從 items 陣列裡「挑出 name 相符那一筆」的 id。
+        # ⚠️ 不能只驗證「陣列裡有這個 name」然後抓第一個 id：
+        #    2026-11-19 實測，回應同時含 opt-125m-smoke(id=1) 與 opt-125m-sim(id=3)，
+        #    舊寫法抓了 1，版本就掛到別的模型上。必須先在物件層切開再比對。
+        pick_id_by_name() {  # pick_id_by_name <json> <name>
+          printf '%s' "$1" \
+            | sed 's/}[[:space:]]*,[[:space:]]*{/}\n{/g' \
+            | grep -E "\"name\"[[:space:]]*:[[:space:]]*\"$2\"" \
+            | head -1 \
+            | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+        }
+
+        # ── 從 workspace 讀評測數字（不依賴 upstream results）───────────────
+        B_STATE="n/a"; B_TPS=""; B_RPS=""; B_TTFT=""; B_URI=""
+        if [ -f "$ART/benchmark.json" ]; then
+          BJ="$(cat "$ART/benchmark.json")"
+          B_STATE="$(json_get state "$BJ")"; B_STATE="${B_STATE:-n/a}"
+          B_TPS="$(printf '%s' "$BJ" | grep -o '"output_tokens_per_second"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([0-9.]*\)"$/\1/')"
+          B_RPS="$(printf '%s' "$BJ" | grep -o '"requests_per_second"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([0-9.]*\)"$/\1/')"
+          B_TTFT="$(printf '%s' "$BJ" | grep -o '"mean_ttft_ms"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([0-9.]*\)"$/\1/')"
+          B_URI="$(json_get report_uri "$BJ")"
+        fi
+
+        emit() {  # emit <status> <model-id> <uri> <exit-code> <msg...>
+          local st="$1" mid="$2" uri="$3" code="$4"; shift 4
+          printf '%s' "$st" > "$(results.registry-status.path)"
+          printf '%s' "$mid" > "$(results.registry-model-id.path)"
+          printf '%s' "$uri" > "$(results.registry-uri.path)"
+          if [ "$code" -eq 0 ]; then echo "$*"; else echo "ERROR: $*" >&2; fi
+          return "$code"
+        }
+
+        # shadow 記錄：Registry 不可用時，同一份內容進審計包（欄位與 Registry 對齊）
+        write_record() {  # write_record <status> <model-id> <reason>
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.registry-record/v1\","
+            echo "  \"status\": \"$1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"namespace\": \"$NS\","
+            echo "  \"version\": \"$VERSION\","
+            echo "  \"run_id\": \"$RUN\","
+            echo "  \"phase1_run_id\": \"$P1_RUN\","
+            echo "  \"phase1_verified\": \"${P1_VERIFIED:-unknown}\","
+            echo "  \"registered_model_id\": \"$2\","
+            echo "  \"reason\": \"$3\","
+            echo "  \"gate_result\": \"$GATE\","
+            echo "  \"approval_decision\": \"$APPROVAL\","
+            echo "  \"benchmark\": {\"state\": \"$B_STATE\", \"output_tokens_per_second\": \"$B_TPS\","
+            echo "                 \"requests_per_second\": \"$B_RPS\", \"mean_ttft_ms\": \"$B_TTFT\", \"report_uri\": \"$B_URI\"},"
+            echo "  \"generated_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$REC"
+        }
+
+        echo "== 註冊：$NS/$MODEL（version=$VERSION）=="
+        echo "  Registry : $REG"
+        echo "  評測     : state=$B_STATE tps=${B_TPS:-?} rps=${B_RPS:-?}"
+
+        # ── 1. 認證（多數 PoC 用匿名，正式環境才帶 token）────────────────────
+        auth=()
+        if [ -n "$REG_TOKEN_SECRET" ]; then
+          tns="${REG_TOKEN_SECRET%%/*}"; tname="${REG_TOKEN_SECRET##*/}"
+          tok="$(oc get secret "$tname" -n "$tns" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d || true)"
+          [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
+        fi
+        OPTS=(-sS -m 20); [ "$P_INSECURE" = "true" ] && OPTS+=(-k)
+
+        # 400/422 這種「請求本身不合法」一定要帶回應體：Registry 的錯誤訊息就在裡面，
+        # 只寫「HTTP 400」等於沒寫（2026-11-19 實測：第一次就是這樣白跑一輪）。
+        fail_api() {  # fail_api <label> <code> <body-file>
+          local label="$1" code="$2" bodyf="$3" snippet=""
+          snippet="$(head -c 300 "$bodyf" 2>/dev/null | tr '\n' ' ')"
+          degrade "$label（HTTP $code）${snippet:+；回應：$snippet}"
+        }
+
+        degrade() {  # degrade <reason> → shadow 或失敗
+          local why="$1" cerr=""
+          # 把 curl 的 stderr 一起寫進 reason：只記 HTTP 000 等於沒記（分不清 DNS／逾時／TLS）
+          cerr="$(head -c 200 "$ART/reg.err" 2>/dev/null | tr '\n' ' ')"
+          [ -n "$cerr" ] && why="$why；curl: $cerr"
+          write_record shadow "" "$why"
+          if [ "$REQUIRED" = "true" ]; then
+            emit failed "" "" 1 "Registry 寫入失敗且 required=true：$why"
+            return $?
+          fi
+          emit shadow "" "$REC" 0 "WARN: $why → 已寫入 shadow 記錄（會隨本 run 的審計包上傳）"
+          return 0
+        }
+
+        # ── 2. registered_model：有就沿用，沒有就建 ────────────────────────
+        code="$(curl "${OPTS[@]}" -o "$ART/reg-list.json" -w '%{http_code}' \
+                  "$API/registered_models?name=$MODEL" "${auth[@]}" 2>"$ART/reg.err")" || code="000"
+        case "$code" in
+          200) : ;;
+          000|401|403|404|5*) fail_api "查詢 registered_models 失敗" "$code" "$ART/reg-list.json"; exit $? ;;
+          *)   fail_api "查詢 registered_models 非預期回應" "$code" "$ART/reg-list.json"; exit $? ;;
+        esac
+
+        # ⚠️ 不能只抓第一個 "id"：Registry 的 name 過濾不保證只回目標，
+        #    實測 ?name=opt-125m-sim 在有名為 opt-125m-smoke 的條目時仍回了它 →
+        #    版本被掛到別的模型上（2026-11-19 踩到）。必須驗證回應裡真的有同名條目。
+        R_LIST="$(cat "$ART/reg-list.json")"
+        MID="$(pick_id_by_name "$R_LIST" "$MODEL")"
+        if [ -z "$MID" ]; then
+          # ⚠️ 不用 customProperties：這版 Registry（v1alpha3）對它的形狀要求與公開文件不同，
+          #    任何一種 `{"string_value":...}` / `{"stringValue":...}` / `{"metadataType":...}`
+          #    都回 400「metadataType not found」（2026-11-19 實測三種全敗）。
+          #    改用 description 裝「鍵=值」串：欄位保證接受（201），證據不丟，只是不可查詢。
+          REG_DESC="managed_by=ai-model-governance-flow namespace=$NS stage=staging"
+          cat > "$ART/reg-create.json" <<EOF
+        {"name":"$MODEL","description":"$REG_DESC"}
+        EOF
+          code="$(curl "${OPTS[@]}" -o "$ART/reg-created.json" -w '%{http_code}' \
+                    -X POST "$API/registered_models" -H 'Content-Type: application/json' \
+                    "${auth[@]}" -d @"$ART/reg-create.json" 2>"$ART/reg.err")" || code="000"
+          case "$code" in
+            200|201) MID="$(json_get id "$(cat "$ART/reg-created.json")")" ;;
+            *) fail_api "建立 registered_model 失敗" "$code" "$ART/reg-created.json"; exit $? ;;
+          esac
+        fi
+        [ -z "$MID" ] && { degrade "Registry 沒有回傳 registered_model id"; exit $?; }
+        echo "  registered_model id : $MID"
+
+        # ── 3. model_version：以 run-id 為鍵（重跑只更新，不新增）────────────
+        code="$(curl "${OPTS[@]}" -o "$ART/ver-list.json" -w '%{http_code}' \
+                  "$API/model_versions?registeredModelId=$MID&name=$VERSION" "${auth[@]}" 2>"$ART/reg.err")" || code="000"
+        [ "$code" = "200" ] || { fail_api "查詢 model_versions 失敗" "$code" "$ART/ver-list.json"; exit $?; }
+        # 同理：version 的 name 過濾也可能回其他版本，必須挑「同名那一筆」的 id
+        V_LIST="$(cat "$ART/ver-list.json")"
+        VID="$(pick_id_by_name "$V_LIST" "$VERSION")"
+
+        # 同上：不用 customProperties，證據全部塞進 description（key=value 串）。
+        VER_DESC="[staging] run_id=$RUN phase1_run_id=$P1_RUN phase1_verified=${P1_VERIFIED:-unknown} gate=$GATE approval=$APPROVAL approver=${APPROVER_REF:-unknown}"
+        VER_DESC="$VER_DESC benchmark_state=$B_STATE tps=$B_TPS rps=$B_RPS ttft_ms=$B_TTFT"
+        VER_DESC="$VER_DESC benchmark_uri=$B_URI endpoint_kind=sandbox-plain-bridge"
+        cat > "$ART/ver-body.json" <<EOF
+        {"name":"$VERSION","registeredModelId":"$MID","description":"$VER_DESC"}
+        EOF
+
+        # 版本已存在時的更新策略（依 2026-11-19 實測能力遞減）：
+        #   PUT     → 405（不支援）
+        #   DELETE  → 405（這版 REST 沒有刪除端點，連清理都得靠 DB/UI）
+        #   PATCH   → 試一次；成功就更新，失敗就「保留原樣」而不是讓 run 失敗
+        # 為什麼「保留」不算失敗：version 已經存在且帶著上一次的證據，
+        #   這不是寫入失敗，是這版 API 不提供覆寫。硬失敗會讓 registry-required=true 的 run
+        #   因為平台限制而紅燈，反而失去告警意義。
+        if [ -n "$VID" ]; then
+          # kubeflow model-registry 的 PATCH 是 merge-patch
+          cat > "$ART/ver-patch.json" <<EOF
+        {"description":"$VER_DESC"}
+        EOF
+          pcode="$(curl "${OPTS[@]}" -o "$ART/ver-patched.json" -w '%{http_code}' \
+                     -X PATCH "$API/model_versions/$VID" \
+                     -H 'Content-Type: application/merge-patch+json' \
+                     "${auth[@]}" -d @"$ART/ver-patch.json" 2>"$ART/reg.err")" || pcode="000"
+          case "$pcode" in
+            200|204)
+              write_record updated "$MID" ok
+              emit updated "$MID" "$API/model_versions/$VID" 0 "OK: 已更新 version $VERSION（id=$VID）"
+              exit 0 ;;
+            *)
+              # 405/415/501：這版 API 不支援覆寫既有版本 → 保留，不動它
+              src="$(head -c 200 "$ART/reg.err" 2>/dev/null | tr '\n' ' ')"
+              body="$(head -c 200 "$ART/ver-patched.json" 2>/dev/null | tr '\n' ' ')"
+              write_record unchanged "$MID" "version $VERSION 已存在，此 Registry 不支援覆寫（PATCH HTTP $pcode）"
+              emit unchanged "$MID" "$API/model_versions/$VID" 0 \
+                "OK（未變更）: version $VERSION 已存在（id=$VID）；此 Registry 不支援 PUT/DELETE/PATCH 覆寫（PATCH HTTP $pcode）${body:+；回應：$body}"
+              exit 0 ;;
+          esac
+        fi
+
+        code="$(curl "${OPTS[@]}" -o "$ART/ver-created.json" -w '%{http_code}' \
+                  -X POST "$API/model_versions" -H 'Content-Type: application/json' \
+                  "${auth[@]}" -d @"$ART/ver-body.json" 2>"$ART/reg.err")" || code="000"
+        case "$code" in
+          200|201) VID="$(json_get id "$(cat "$ART/ver-created.json")")"
+                   write_record registered "$MID" ok
+                   emit registered "$MID" "$API/model_versions/$VID" 0 \
+                     "OK: 已建立 version $VERSION（id=$VID）" ;;
+          *)       fail_api "建立 model_version 失敗" "$code" "$ART/ver-created.json"; exit $? ;;
+        esac

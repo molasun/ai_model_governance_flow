@@ -1,0 +1,196 @@
+# phase3-maas —— Phase 3 獨立流水線（第一步：發佈到 MaaS）
+#
+# 為什麼獨立成一條 pipeline（2026-11-23 定案，取代原本掛在 Phase 2 尾端的做法）：
+#   Phase 2 的職責是「把批准的模型部署成功並登記到 Registry」；
+#   「對外發佈」是另一個決策 —— 對象、審批、頻率都不同。
+#   把兩者綁在一起，會出現「Registry 記了 v1，但 MaaS 上是上一次部署」這種漂移。
+#
+# 但獨立不等於重新人抄參數：
+#   Phase 3 的輸入是 Phase 2 已經沉澱下來的兩個事實 ——
+#     ① `ai-staging` 裡那個 Ready=True 的 LLMInferenceService（部署事實）
+#     ② Registry 裡那一筆 model + version（登記事實）
+#   本 pipeline 的第一步就是**校驗兩者一致**，然後才發佈。
+#
+# 觸發方式（三種都可以）：
+#   - 人工：`oc create -f pipelinerun.yaml`
+#   - Phase 2 結束後手動觸發（建議：人工確認「這次要對外」）
+#   - Tekton Trigger/EventListener（CI 化之後）
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase3-maas
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 把 Registry 已登記的模型版本發佈到 MaaS，並斷言匿名呼叫被拒
+  workspaces:
+    - name: artifacts
+      description: 審計包（registry-check.json、maas.json、bundle.json）
+
+  params:
+    - name: model-name
+      type: string
+      description: 要發佈的模型（必須同時存在於 ai-staging 與 Registry）
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: model-version
+      type: string
+      default: ""
+      description: 要發佈的 Registry 版本（例：v1）；空 = 只驗模型存在
+
+    # ── Registry（Phase 2 的登記事實）─────────────────────────────
+    - name: registry-url
+      type: string
+      default: https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io
+    - name: registry-token-secret
+      type: string
+      default: modelops-pipelines/evalhub-token
+    - name: require-registry-entry
+      type: string
+      default: "true"
+      description: >-
+        true = Registry 沒有這一筆就不發佈（正式環境）。
+        false = 只記 WARN（示範環境：Phase 2 還沒登記過也能試發佈）。
+
+    # ── MaaS 發佈 ────────────────────────────────────────────────
+    - name: gateway-url
+      type: string
+      default: ""
+      description: >-
+        選填，覆寫對外基底 URL（含模型路徑，不含 /v1）。
+        留空 = 自動讀 LLMInferenceService.status.url（推薦：路徑由平台決定，
+        硬編碼 /llm/<model> 在部分部署上是錯的，會拿到 503）。
+    - name: maas-domain
+      type: string
+      default: ""
+      description: 只在讀不到 status.url 時當 fallback（路徑用 /llm/<model>）
+    - name: maas-subjects
+      type: string
+      default: "group:modelops-consumers"
+    - name: maas-tier
+      type: string
+      default: basic
+    - name: maas-rate-limit
+      type: string
+      default: "100"
+    - name: maas-required
+      type: string
+      default: "true"
+      description: true = 發佈失敗就讓 run 失敗
+    - name: require-unauth-verified
+      type: string
+      default: "false"
+      description: >-
+        true = 匿名呼叫必須拿到 401/403 才算成功；若只拿到 5xx/000（例如網關還在收斂）
+        就失敗。false = 記 published-unverified 繼續。**正式環境請設 true**。
+
+    # ── 審計包 ───────────────────────────────────────────────────
+    - name: bundle-bucket
+      type: string
+      default: modelops-artifacts
+    - name: bundle-prefix
+      type: string
+      default: runs
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+    - name: bundle-required
+      type: string
+      default: "false"
+
+  results:
+    - name: registry-found
+      value: $(tasks.verify-registry.results.found)
+    - name: publish-status
+      value: $(tasks.publish-maas.results.publish-status)
+    - name: gateway-url
+      value: $(tasks.publish-maas.results.gateway-url)
+    - name: unauth-code
+      value: $(tasks.publish-maas.results.unauth-code)
+    - name: bundle-uri
+      value: $(finally.upload-run-bundle.results.bundle-uri)
+
+  tasks:
+    # ① 只發佈「已登記」的版本：Registry 是對外可引用的身分
+    - name: verify-registry
+      taskRef:
+        name: verify-registry-entry
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-version
+          value: $(params.model-version)
+        - name: registry-url
+          value: $(params.registry-url)
+        - name: registry-token-secret
+          value: $(params.registry-token-secret)
+        - name: required
+          value: $(params.require-registry-entry)
+
+    # ② 發佈（Subscription → AuthPolicy → ModelRef → 匿名 401 斷言）
+    - name: publish-maas
+      runAfter:
+        - verify-registry
+      taskRef:
+        name: publish-maas
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: tier
+          value: $(params.maas-tier)
+        - name: rate-limit
+          value: $(params.maas-rate-limit)
+        - name: subjects
+          value: $(params.maas-subjects)
+        - name: gateway-url
+          value: $(params.gateway-url)
+        - name: maas-domain
+          value: $(params.maas-domain)
+        - name: required
+          value: $(params.maas-required)
+        - name: require-unauth-verified
+          value: $(params.require-unauth-verified)
+
+  finally:
+    # 審計包：stage=maas（gate/security 對本階段不適用，會自動記 n/a）
+    # ⚠️ finally 不可引用 tasks 的 results（未執行時整段會被跳過），所以只用 params
+    - name: upload-run-bundle
+      taskRef:
+        name: upload-run-bundle
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: stage
+          value: maas
+        # finally 傳 $(tasks.status)：Succeeded / Failed / Completed
+        # 不傳的話 bundle 會寫 "unknown"，審計時看不出這條 run 到底成不成功
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        - name: required
+          value: $(params.bundle-required)

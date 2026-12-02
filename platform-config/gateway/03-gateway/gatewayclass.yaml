@@ -1,0 +1,11 @@
+# GatewayClass —— cluster-scoped；管理 label 供 cleanup.sh 驗證歸屬
+# 注意：install_gateway.sh 套用前會先檢查存在性（此名稱可能是 OCP 平台自帶），
+#       既有資源沿用不套用，故 label 僅會出現在本專案真正新建的 GatewayClass 上
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: openshift-default
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  controllerName: "openshift.io/gateway-controller/v1"

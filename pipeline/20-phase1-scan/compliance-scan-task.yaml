@@ -1,0 +1,501 @@
+# compliance-scan —— GATE 1：合規 + 制品掃描（失敗即停）
+#
+# 對應原版 ModelOps 的 compliance-artifact-scan-task：
+#   原版掃「OCI modelcar 制品 + 服務鏡像（Trivy CVE）」，結果寫 Model Registry。
+#   本實作（M2）掃「模型定義合規 + 部署鏡像 CVE」，結果寫 S3（暫不寫 Registry）。
+#
+# 為何掃「部署鏡像」而不是 modelcar：
+#   M1/M2 走 simulated 模式，沒有 modelcar 制品；但 simulator 鏡像本身是會被部署、
+#   會被攻擊面暴露的實體 —— 掃它同樣能驗證 Trivy 鏈路與 GATE 語義，且立即可跑。
+#   等 internal/external 模式接入真實制品後，只需把 scan-target 換成 modelcar。
+#
+# 判定（GATE 失敗 → Task 失敗 → Pipeline 停止）：
+#   critical 數 > max-critical（預設 0）或 high 數 > max-high（預設 999）→ fail
+#   → 刻意讓「critical」預設為 0（不容忍），high 給寬鬆預設避免初始即紅。
+#   → 要驗證 GATE 真的會擋，把 max-high 設 0 重跑即可。
+#
+# 例外（waiver）模型 —— 不放寬閾值，改為顯式例外：
+#   超標時，若 waiver-id / waiver-approver / waiver-reason / waiver-expires 四欄齊備、
+#   且 waiver-expires（UTC 日期）尚未過期 → 放行，但在日誌、S3 報告（gate-context.txt）
+#   與 Task result（waiver-applied）都留下記錄。
+#   任欄缺漏或已過期 → 不生效，超標照樣 FAIL（並在日誌說明例外為何無效）。
+#   設計理由：閾值可調 = 永久鬆綁且無痕；例外有單號/人/理由/期限 = 可審計、可到期收回。
+#
+# 計數基準（重要）：
+#   count-fixable-only=true（預設）→ GATE 只算「有修補版本」的漏洞（Trivy --ignore-unfixed）。
+#   原因：外部基礎映像（本專案掃的 simulator 鏡像）常帶既有 CRITICAL，其中多數上游尚未修補，
+#   團隊無能為力；若全量計數，max-critical=0 會讓任何真實鏡像必然紅 → GATE 形同不可用。
+#   全量數字仍會存進報告（trivy.json）並印在日誌裡，只是不作為放行依據。
+#   要改回全量嚴格計數：count-fixable-only=false。
+#
+# 掃描結果去向（M2 決策）：
+#   只落 MinIO S3（bucket 預設 modelops-artifacts），不寫 Model Registry
+#   （Registry 目前定位為「模型清單/元數據」，治理軌跡留待後續）。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: compliance-scan
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: GATE 1 — 模型定義合規檢查 + 鏡像 CVE 掃描（Trivy），報告落 S3
+  workspaces:
+    - name: model-src
+      description: 模型定義來源（唯讀）
+    - name: artifacts
+      description: 掃描產物暫存（可寫；步驟間傳遞報告與憑證）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+    - name: scan-image
+      type: string
+      default: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1
+      description: 要掃 CVE 的鏡像（M2 為 simulator 鏡像）
+    - name: severity
+      type: string
+      default: HIGH,CRITICAL
+      description: Trivy 關注的嚴重度
+    - name: max-critical
+      type: string
+      default: "0"
+      description: 允許的 CRITICAL 數量上限（超過即 GATE 失敗）
+    - name: max-high
+      type: string
+      default: "999"
+      description: 允許的 HIGH 數量上限
+    - name: count-fixable-only
+      type: string
+      default: "true"
+      description: GATE 只計「有修補版本」的漏洞（true/false）；false 則全量計數
+    - name: require-scan-success
+      type: string
+      default: "true"
+      description: 掃描未成功（DB 下載失敗／磁碟不足／無掃描目標）時直接 FAIL，避免「0 漏洞」被誤當安全；waiver 不適用
+    # ── 例外（waiver）模型 ────────────────────────────────────────────
+    # 閾值不動，例外是顯式物件：四個欄位缺一不可，且到期自動失效。
+    # 全空 = 沒有例外（預設），超標就是 GATE FAIL。
+    - name: waiver-id
+      type: string
+      default: ""
+      description: 例外單號（如 WAIVER-2026-011），空 = 無例外
+    - name: waiver-approver
+      type: string
+      default: ""
+      description: 核准人（信箱或帳號），用於審計
+    - name: waiver-reason
+      type: string
+      default: ""
+      description: 例外理由（為何無法在期限內修補）
+    - name: waiver-expires
+      type: string
+      default: ""
+      description: 例外到期日 YYYY-MM-DD（UTC）；過期後 Gate 自動恢復嚴格
+    - name: required-owner
+      type: string
+      default: "true"
+      description: 是否要求 model.owner 非空
+    - name: allowed-ns-prefix
+      type: string
+      default: ai-
+      description: 目標命名空間必須以此前綴開頭（防止誤部署到生產 llm）
+    - name: s3-bucket
+      type: string
+      default: modelops-artifacts
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+  results:
+    - name: gate-result
+      description: GATE 1 判定（passed / failed）
+    - name: critical-count
+    - name: high-count
+    - name: waiver-applied
+      description: 本次實際生效的例外單號（無則為 none）
+    - name: report-uri
+      description: 報告在 S3 的位置
+  steps:
+    # ── 1. 準備：讀 S3 憑證（寫入 workspace，避免在日誌洩漏）────────────
+    - name: prepare-credentials
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        ART="$(workspaces.artifacts.path)"
+        mkdir -p "$ART/env"
+
+        # namespace 白名單（防誤部署到生產）
+        NS="$(awk '
+          /^  exposure:/         { inexp=1; next }
+          inexp && /^    [a-z]/ && !/^    namespace:/ { inexp=0 }
+          inexp && /^    namespace:/ { sub(/^    namespace:[ ]*/, ""); gsub(/^"|"$/, ""); print; exit }
+        ' "$(workspaces.model-src.path)/$(params.config-file)")"
+        echo "target-namespace=$NS"
+        case "$NS" in
+          "$(params.allowed-ns-prefix)"*)
+            echo "namespace 前綴檢查通过（$NS 以 $(params.allowed-ns-prefix) 開頭）" ;;
+          *)
+            echo "GATE1 FAIL: 目標命名空間 $NS 不在允許前綴 $(params.allowed-ns-prefix) 內" >&2
+            exit 1 ;;
+        esac
+
+        # 取 MinIO 憑證（值寫檔，不印）
+        for k in AWS_S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+          v="$(oc get secret "$(params.s3-secret-name)" -n "$(params.s3-secret-ns)" \
+               -o jsonpath="{.data.$k}" 2>/dev/null | base64 -d || true)"
+          if [ -z "$v" ]; then
+            echo "WARN: 取不到 $k（Secret $(params.s3-secret-ns)/$(params.s3-secret-name)）→ 後續跳過 S3 上傳" >&2
+            echo "S3_AVAILABLE=false" > "$ART/env/s3.env"
+            exit 0
+          fi
+          printf '%s=%q\n' "$k" "$v" >> "$ART/env/s3.env"
+        done
+        echo "S3_AVAILABLE=true" >> "$ART/env/s3.env"
+        chmod 600 "$ART/env/s3.env"
+        echo "S3 憑證已就緒（$(params.s3-secret-ns)/$(params.s3-secret-name)）"
+
+    # ── 2. 模型定義合規 ───────────────────────────────────────────────
+    - name: config-compliance
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        ART="$(workspaces.artifacts.path)"
+        f="$(workspaces.model-src.path)/$(params.config-file)"
+
+        get_val() {
+          awk -v k="$1" '$0 ~ "^  " k ":" { sub("^  " k ":[ ]*", ""); gsub(/^"|"$/, ""); print; exit }' "$f"
+        }
+        owner="$(get_val owner)"
+        mode="$(get_val mode)"
+        name="$(get_val name)"
+
+        echo "== 模型定義合規檢查 =="
+        echo "  name  : $name"
+        echo "  mode  : $mode"
+        echo "  owner : ${owner:-（空）}"
+
+        violations=0
+        # 規則 1：owner 必填（可關閉）
+        if [ "$(params.required-owner)" = "true" ] && [ -z "$owner" ]; then
+          echo "  [VIOLATION] model.owner 為必填（治理要求標明負責團隊）" >&2
+          violations=$((violations + 1))
+        fi
+        # 規則 2：mode 必須是已支援的模式
+        case "$mode" in
+          simulated|internal|external) : ;;
+          *) echo "  [VIOLATION] mode=$mode 不合法（允許 simulated/internal/external）" >&2
+             violations=$((violations + 1)) ;;
+        esac
+        # 規則 3：name 必須符合 DNS-1123 且 <= 50
+        if ! printf '%s' "$name" | grep -Eq '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' || [ "${#name}" -gt 50 ]; then
+          echo "  [VIOLATION] name=$name 不符 DNS-1123 或超過 50 字元" >&2
+          violations=$((violations + 1))
+        fi
+
+        printf '%s' "$violations" > "$ART/config-violations"
+        if [ "$violations" -gt 0 ]; then
+          echo "GATE1 FAIL: 定義合規檢查有 $violations 項違規" >&2
+          exit 1
+        fi
+        echo "定義合規檢查通過（0 項違規）"
+
+    # ── 3. Trivy 鏡像 CVE 掃描 ────────────────────────────────────────
+    - name: trivy-scan
+      image: docker.io/aquasec/trivy:latest
+      script: |
+        #!/bin/sh
+        # ⚠️ Trivy 官方鏡像基於 alpine，只有 /bin/sh（無 bash）→ 不可用 #!/bin/bash 或 pipefail
+        set -eu
+        ART="$(workspaces.artifacts.path)"
+        IMAGE="$(params.scan-image)"
+        SEV="$(params.severity)"
+        echo "== Trivy 掃描：$IMAGE =="
+
+        # ── 掃描失敗的處理（重點：不能把「沒掃到」當成「沒漏洞」）─────────
+        # 這裡刻意 exit 0：讓 gate-evaluate 留下完整判定與結果檔，
+        # 否則 Task 直接失敗時 report-uri / 報告欄位都是空的，事後查不出原因。
+        fail_scan() {   # <reason>
+          echo "WARN: Trivy 掃描未成功：$1" >&2
+          echo "      → 0 漏洞「不可信」，由 gate-evaluate 依 require-scan-success 判定失敗" >&2
+          if [ -f "$ART/trivy-json.log" ]; then
+            tail -5 "$ART/trivy-json.log" | sed 's/^/    /' >&2 || true
+          fi
+          printf 'failed' > "$ART/scan-status"
+          printf '%s' "$1" > "$ART/scan-error"
+          [ -s "$ART/trivy.json" ] || echo '{"Results":[]}' > "$ART/trivy.json"
+          printf '0' > "$ART/critical"
+          printf '0' > "$ART/high"
+          printf '0' > "$ART/critical-total"
+          printf '0' > "$ART/high-total"
+          {
+            echo "SCAN FAILED: $1"
+            echo "image: $IMAGE"
+            echo "time : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "---- trivy 原始輸出（末 20 行）----"
+            [ -f "$ART/trivy-json.log" ] && tail -20 "$ART/trivy-json.log" || true
+          } > "$ART/trivy.txt"
+          rm -rf "$ART/trivy-cache"     # 清快取：DB 約 1GB，留著會撐爆 PVC
+          echo "SCAN_STATUS=failed（$1）"
+          exit 0
+        }
+
+        # ── 1. 全量掃描（存檔用）────────────────────────────────────────
+        rc=0
+        trivy image \
+          --format json \
+          --output "$ART/trivy.json" \
+          --scanners vuln \
+          --severity "$SEV" \
+          --cache-dir "$ART/trivy-cache" \
+          --quiet \
+          "$IMAGE" > "$ART/trivy-json.log" 2>&1 || rc=$?
+
+        [ "$rc" -eq 0 ] || fail_scan "trivy 退出碼 $rc（常見：漏洞 DB 下載失敗／磁碟不足／映像拉不到）"
+        [ -s "$ART/trivy.json" ] || fail_scan "trivy 沒有產生 JSON 報告"
+        grep -q '"Target"' "$ART/trivy.json" || fail_scan "報告中沒有任何掃描目標（Results 為空）"
+
+        # 走到這裡才代表「真的掃過」；下游據此避免「0 漏洞」被誤當成安全
+        printf 'ok' > "$ART/scan-status"
+
+        # ── 2. GATE 計數基準（只看有修補版本的漏洞）──────────────────────
+        GATE_JSON="$ART/trivy.json"
+        if [ "$(params.count-fixable-only)" = "true" ]; then
+          rc2=0
+          trivy image \
+            --format json \
+            --output "$ART/trivy-gate.json" \
+            --scanners vuln \
+            --severity "$SEV" \
+            --ignore-unfixed \
+            --cache-dir "$ART/trivy-cache" \
+            --quiet \
+            "$IMAGE" >> "$ART/trivy-json.log" 2>&1 || rc2=$?
+          [ "$rc2" -eq 0 ] || fail_scan "第二次掃描（--ignore-unfixed）退出碼 $rc2"
+          [ -s "$ART/trivy-gate.json" ] || fail_scan "第二次掃描沒有產生 JSON"
+          GATE_JSON="$ART/trivy-gate.json"
+        fi
+
+        # 統計（不依賴 jq）
+        count_sev() { grep -o "\"Severity\":[[:space:]]*\"$1\"" "$2" | wc -l | tr -d ' '; }
+        critical=$(count_sev CRITICAL "$GATE_JSON")
+        high=$(count_sev HIGH "$GATE_JSON")
+        total_critical=$(count_sev CRITICAL "$ART/trivy.json")
+        total_high=$(count_sev HIGH "$ART/trivy.json")
+        echo "  GATE 計數來源 : $GATE_JSON"
+        echo "  CRITICAL : $critical（全量 $total_critical）"
+        echo "  HIGH     : $high（全量 $total_high）"
+        printf '%s' "$critical" > "$ART/critical"
+        printf '%s' "$high" > "$ART/high"
+        printf '%s' "$total_critical" > "$ART/critical-total"
+        printf '%s' "$total_high" > "$ART/high-total"
+
+        # ── 3. 人可讀摘要（全量，供人判斷）──────────────────────────────
+        trivy image --format table --scanners vuln --severity "$SEV" \
+          --cache-dir "$ART/trivy-cache" --quiet "$IMAGE" > "$ART/trivy.txt" 2>&1 || true
+        # 空檔案會讓人「下載到 0 byte」而誤判成報告壞掉 → 至少留一行說明
+        [ -s "$ART/trivy.txt" ] || echo "（trivy 未輸出 table；請改看 trivy.json）" > "$ART/trivy.txt"
+        head -40 "$ART/trivy.txt" || true
+
+        # 釋放空間：漏洞 DB + cache 約 1GB，不留在 PVC 上（後續上傳/審計包不需要）
+        rm -rf "$ART/trivy-cache"
+        echo "SCAN_STATUS=ok（CRITICAL $critical / HIGH $high，全量 $total_critical / $total_high）"
+
+    # ── 4. 上傳報告到 S3 ──────────────────────────────────────────────
+    - name: upload-report
+      image: quay.io/rhtw/tools:1.2.0
+      env:
+        # ⚠️ 必須指定可寫的 MC_CONFIG_DIR：
+        #   Tekton step 容器以非 root 執行，home 是 `/`（不可寫）→ mc 預設寫 ~/.mc 會失敗。
+        #   日誌裡的 `mkdir /.docker: permission denied` 就是同一個根因。
+        - name: MC_CONFIG_DIR
+          value: $(workspaces.artifacts.path)/mc
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        mkdir -p "$MC_CONFIG_DIR"
+        # shellcheck disable=SC1090
+        source "$ART/env/s3.env"
+
+        MODEL="$(awk '$0 ~ "^  name:" { sub(/^  name:[ ]*/, ""); gsub(/^"|"$/, ""); print; exit }' \
+                 "$(workspaces.model-src.path)/$(params.config-file)")"
+        TS="$(date -u +%Y%m%dT%H%M%SZ)"
+        KEY="scans/${MODEL}/${TS}"
+
+        # 門檻/例外一併落報告：日後查「為什麼這次放行」不必回頭翻 PipelineRun spec
+        # 用 echo 逐行寫，避免 heredoc 在 YAML block scalar 裡的縮排陷阱
+        {
+          echo "model=$MODEL"
+          echo "scan-image=$(params.scan-image)"
+          echo "severity=$(params.severity)"
+          echo "count-fixable-only=$(params.count-fixable-only)"
+          echo "max-critical=$(params.max-critical)"
+          echo "max-high=$(params.max-high)"
+          echo "waiver-id=$(params.waiver-id)"
+          echo "waiver-approver=$(params.waiver-approver)"
+          echo "waiver-reason=$(params.waiver-reason)"
+          echo "waiver-expires=$(params.waiver-expires)"
+          echo "generated-at=$TS"
+        } > "$ART/gate-context.txt"
+
+        if [ "${S3_AVAILABLE:-false}" != "true" ]; then
+          echo "WARN: S3 不可用 → 跳過上傳（報告僅存在於本次 Task 的 workspace）"
+          printf 'skipped' > "$ART/report-uri"
+          exit 0
+        fi
+
+        # 保留 mc 的錯誤輸出，不要全吞（否則失敗時無從診斷）
+        if ! mc alias set s3 "$AWS_S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" --api S3v4 \
+               > "$ART/mc-alias.log" 2>&1; then
+          echo "WARN: mc alias 設定失敗（endpoint=$AWS_S3_ENDPOINT）→ 跳過上傳" >&2
+          sed 's/^/    /' "$ART/mc-alias.log" >&2
+          printf 'skipped' > "$ART/report-uri"
+          exit 0
+        fi
+        echo "mc alias 設定成功（endpoint=$AWS_S3_ENDPOINT）"
+
+        mc mb --ignore-existing "s3/$(params.s3-bucket)" >/dev/null 2>&1 || true
+
+        ok=0
+        for f in trivy.json trivy-gate.json trivy.txt config-violations gate-context.txt; do
+          [ -f "$ART/$f" ] || continue
+          if mc cp "$ART/$f" "s3/$(params.s3-bucket)/${KEY}/$f" >/dev/null 2>&1; then
+            ok=$((ok + 1))
+          else
+            echo "WARN: 上傳 $f 失敗" >&2
+          fi
+        done
+        URI="s3://$(params.s3-bucket)/${KEY}/"
+        echo "已上傳 $ok 個檔案 → $URI"
+        printf '%s' "$URI" > "$ART/report-uri"
+
+    # ── 5. GATE 判定（決定成敗）────────────────────────────────────────
+    - name: gate-evaluate
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        ART="$(workspaces.artifacts.path)"
+        critical="$(cat "$ART/critical" 2>/dev/null || echo 0)"
+        high="$(cat "$ART/high" 2>/dev/null || echo 0)"
+        critical_total="$(cat "$ART/critical-total" 2>/dev/null || echo "$critical")"
+        high_total="$(cat "$ART/high-total" 2>/dev/null || echo "$high")"
+        uri="$(cat "$ART/report-uri" 2>/dev/null || echo '(未上傳)')"
+
+        W_ID="$(params.waiver-id)"
+        W_APPROVER="$(params.waiver-approver)"
+        W_REASON="$(params.waiver-reason)"
+        W_EXPIRES="$(params.waiver-expires)"
+
+        echo "== GATE 1 判定 =="
+        echo "  CRITICAL : $critical（上限 $(params.max-critical)，全量 $critical_total）"
+        echo "  HIGH     : $high（上限 $(params.max-high)，全量 $high_total）"
+        echo "  計數基準 : count-fixable-only=$(params.count-fixable-only)"
+        echo "  例外單號 : ${W_ID:-（無）}"
+        echo "  報告     : $uri"
+        scan_status="$(cat "$ART/scan-status" 2>/dev/null || echo unknown)"
+        echo "  掃描狀態 : $scan_status"
+
+        printf '%s' "$critical" > "$(results.critical-count.path)"
+        printf '%s' "$high" > "$(results.high-count.path)"
+        printf '%s' "$uri" > "$(results.report-uri.path)"
+
+        # ── 例外（waiver）有效性判定 ──────────────────────────────────
+        # 四欄齊備 + 未過期才有效；任何一項不滿足都當作「沒有例外」，不靜默放行。
+        today="$(date -u +%F)"
+        waiver_valid=false
+        waiver_status="無例外"
+        if [ -n "$W_ID$W_APPROVER$W_REASON$W_EXPIRES" ]; then
+          missing=""
+          [ -n "$W_ID" ]       || missing="$missing waiver-id"
+          [ -n "$W_APPROVER" ] || missing="$missing waiver-approver"
+          [ -n "$W_REASON" ]   || missing="$missing waiver-reason"
+          [ -n "$W_EXPIRES" ]  || missing="$missing waiver-expires"
+          if [ -n "$missing" ]; then
+            waiver_status="無效（缺少欄位:$missing）"
+          elif ! printf '%s' "$W_EXPIRES" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+            waiver_status="無效（waiver-expires 格式須為 YYYY-MM-DD，收到 $W_EXPIRES）"
+          elif [[ "$W_EXPIRES" < "$today" ]]; then
+            waiver_status="已過期（$W_EXPIRES < 今天 $today）"
+          else
+            waiver_valid=true
+            waiver_status="生效中（至 $W_EXPIRES）"
+          fi
+        fi
+        echo "  例外狀態 : $waiver_status"
+        # 落檔讓審計看得出「為什麼例外沒生效」（已過期／缺欄位／格式錯／無例外）
+        printf '%s' "$waiver_status" > "$ART/waiver-status"
+
+        # ── 掃描有沒有真的跑完（比漏洞數更重要的前置條件）───────────────
+        # 「0 漏洞」只有在掃描成功時才可信；DB 下載失敗/磁碟滿/沒有目標時必須擋下，
+        # 而且 waiver（例外）不適用 —— 例外是接受已知風險，不是接受「不知道」。
+        if [ "$scan_status" = "failed" ] && [ "$(params.require-scan-success)" = "true" ]; then
+          scan_err="$(cat "$ART/scan-error" 2>/dev/null || echo '（未記錄原因）')"
+          echo "GATE1 FAIL: 掃描未成功 → 0 漏洞不可信，不放行" >&2
+          echo "GATE1 FAIL: 原因=$scan_err" >&2
+          echo "  → 例外（waiver）不適用於掃描失敗；請修復（磁碟/DB/網路/映像）後重跑" >&2
+          echo "  → 症狀參考：trivy 日誌有 'no space left on device' 表示 workspace 太小（DB 約 1GB）" >&2
+          printf 'failed' > "$(results.gate-result.path)"
+          printf 'none' > "$(results.waiver-applied.path)"
+          printf 'failed' > "$ART/gate-result"
+          printf 'none' > "$ART/waiver-applied"
+          exit 1
+        fi
+
+        # ── 超標判定 ─────────────────────────────────────────────────
+        exceeded=""
+        if [ "$critical" -gt "$(params.max-critical)" ]; then
+          exceeded="$exceeded CRITICAL=$critical>$(params.max-critical)"
+        fi
+        if [ "$high" -gt "$(params.max-high)" ]; then
+          exceeded="$exceeded HIGH=$high>$(params.max-high)"
+        fi
+
+        if [ -n "$exceeded" ]; then
+          if [ "$waiver_valid" = "true" ]; then
+            echo "WARN: GATE1 超標但例外生效 → 放行" >&2
+            echo "WARN:   超標項目:$exceeded" >&2
+            echo "WARN:   例外 $W_ID｜核准 $W_APPROVER｜到期 $W_EXPIRES｜理由 $W_REASON" >&2
+            echo "WARN:   這是被接受的風險，非修復；到期後自動恢復嚴格" >&2
+            printf '%s' "$W_ID" > "$(results.waiver-applied.path)"
+            echo "GATE1 PASS（by waiver $W_ID）"
+            printf 'passed' > "$(results.gate-result.path)"
+            # 同時落檔：下游（如 run bundle）在 finally 讀檔比引用 Task result 安全
+            # （finally 引用「沒執行過的 Task」的 result 會導致該 finally 被跳過）
+            printf 'passed' > "$ART/gate-result"
+            printf '%s' "$W_ID" > "$ART/waiver-applied"
+            exit 0
+          fi
+          echo "GATE1 FAIL:$exceeded" >&2
+          echo "GATE1 FAIL: 例外狀態=$waiver_status → 不放行" >&2
+          if [ -n "$W_ID$W_APPROVER$W_REASON$W_EXPIRES" ]; then
+            echo "  → 例外參數已提供但無效，請補齊四欄或修正到期日（今天是 $today）" >&2
+          else
+            echo "  → 若確認為可接受的既有風險，請提供 waiver-id/approver/reason/expires 四欄" >&2
+          fi
+          printf 'none' > "$(results.waiver-applied.path)"
+          printf 'failed' > "$(results.gate-result.path)"
+          printf 'failed' > "$ART/gate-result"
+          # 例外「請求了但無效（過期/缺欄位）」→ 記 none，讓審計看得出沒生效
+          printf 'none' > "$ART/waiver-applied"
+          exit 1
+        fi
+
+        # 在容忍度內放行，但仍要留下「有多少已知風險被接受」的痕跡
+        if [ "$critical" -gt 0 ] || [ "$high" -gt 0 ]; then
+          echo "WARN: GATE1 在容忍度內放行，但仍有可修補漏洞 CRITICAL=$critical / HIGH=$high" \
+               "→ 這是被接受的技術債，需排期升級基礎映像" >&2
+        fi
+        if [ "$waiver_valid" = "true" ]; then
+          echo "NOTE: 例外 $W_ID 已提供但本次未超標 → 未使用（waiver-applied=none）"
+        fi
+        printf 'none' > "$(results.waiver-applied.path)"
+        echo "GATE1 PASS（CRITICAL $critical/$(params.max-critical)  HIGH $high/$(params.max-high)）"
+        printf 'passed' > "$(results.gate-result.path)"
+        printf 'passed' > "$ART/gate-result"
+        printf 'none' > "$ART/waiver-applied"

@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# MetalLB 全部階段的彙整入口（便利用途）
+#
+# ⚠️ 前置：metallb-operator 需已安裝（本模組不含 operator 安裝）
+# 正式部署請用 install_metallb.sh，它會依依賴順序執行並等待就緒：
+#     01-metallb（等 Pod 就緒）→ 02-ip-pool（取得 node IP、由使用者決定範圍後套用）
+#
+# 本檔僅供「一次全上」或 `kustomize build` 檢視用；kustomize 不保證資源套用順序。
+resources:
+  - 01-metallb
+  - 02-ip-pool

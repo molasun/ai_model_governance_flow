@@ -1,0 +1,18 @@
+# 第二個 Gateway 的 L2 宣告 —— 只宣告 obs-pool，與 maas-advertisement 分離
+#
+# 為什麼要獨立一個 L2Advertisement：
+#   每個池要有明確的宣告者；若把 obs-pool 塞進 maas-advertisement，
+#   兩個池會由同一宣告統一處理，無法獨立控制宣告節點。
+#   獨立宣告可各自加 nodeSelectors（未來若要綁定不同邊緣節點）。
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識歸屬
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: obs-advertisement
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  ipAddressPools:
+    - obs-pool

@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 模組 02：MLflow
+#
+# ⚠️ Secret（mlflow-s3-credentials）由 install_mlflow.sh 渲染：
+#    值取自 minio-dev/minio-info，寫入 MLflow 所在的命名空間（預設 redhat-ods-applications），
+#    以保證與 MinIO 的憑證同源。故本清單只含 CR。
+# 前置：模組 00（MinIO）已安裝，且 bucket `mlflow` 存在。
+# 請用：bash scripts/install_mlflow.sh
+resources:
+  - mlflow.yaml

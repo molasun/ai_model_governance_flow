@@ -1,0 +1,485 @@
+# phase1-full —— 完整 Phase 1：掃描 → 部署 → 紅隊 → 拆除 → 人工門禁（S2：run 級審計包）
+#
+# 這條 Pipeline 不新增任何 Task 邏輯，只做「組裝」：
+#   全部 taskRef 指向 10/20/30/70 目錄既有、已驗證的 Task。
+#   好處是各切片的驗證基線不被破壞，整合層壞掉時可以立刻判斷「是組裝問題，不是 Task 問題」。
+#
+# 流程（2026-11-12 調整，與上游 jhurlocker/ModelOps 對齊）：
+#
+#   resolve-model ─▶ compliance-scan(GATE1) ─▶ deploy-model ─▶ security-scan(GATE2) ─▶ teardown
+#        │                   │                                        │                  │
+#        │                   └──── gate-result / report-uri ─────────┘                  │
+#        │                        critical / high / waiver                               │
+#        │                                                                               ▼
+#        │                                                        wait-approval(HITL，最後一步)
+#        │                                                                               │
+#        └────────────────────────── finally: upload-run-bundle（一定執行）◀─────────────┘
+#                                    → s3://<bucket>/runs/<model>/<run-id>/
+#
+# 三個刻意的設計：
+#
+# 1) **GATE2 在 deploy 之後**：紅隊需要活的 endpoint，沒有部署就沒有東西可掃。
+# 2) **approval 在 teardown 之後**：批准的是「要不要推進到 staging」，不是「要不要部署到沙箱」。
+#    放在 teardown 之後是為了「等人批准時不佔資源」。上游把這道門放在 Phase 2 起點；
+#    本專案放在 Phase 1 尾端，語義相同但不必等 Phase 2 先存在（見 docs/design/phase2-staging.md §10.1）。
+# 3) **finally 一定要跑**：GATE1 失敗、GATE2 擋下、拒絕、逾時都不會跑到 approval，
+#    但審計包必須留 —— 那正是最需要證據的情境。
+#
+# 代價（已知）：Phase 1 現在全自動，中間沒有人工剎車；唯一的門是 GATE1/GATE2。
+#   若組織要求「部署前必須有人批准」，就得改回 approval 在 deploy 之前
+#   （但那樣 GATE2 只能做事後記錄）。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase1-full
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 完整 Phase 1 — GATE1 掃描 + 人工門禁 + 部署/拆除，run 級審計包落 S3
+  # ⚠️ Tekton v1 起必須用 taskRunTemplate 指定 SA（頂層 serviceAccountName 會被忽略）
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      description: 模型定義來源（ConfigMap / PVC）
+    - name: artifacts
+      description: 掃描產物與審批記錄（emptyDir；run 結束即消失，故需上傳 S3）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+    # ── GATE1（轉發給 compliance-scan）──────────────────────────────
+    - name: scan-image
+      type: string
+      default: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1
+    - name: max-critical
+      type: string
+      default: "0"
+    - name: max-high
+      type: string
+      default: "999"
+    - name: count-fixable-only
+      type: string
+      default: "true"
+    - name: require-scan-success
+      type: string
+      default: "true"
+      description: 掃描未成功時直接 FAIL（避免 0 漏洞被誤當安全）
+    - name: waiver-id
+      type: string
+      default: ""
+    - name: waiver-approver
+      type: string
+      default: ""
+    - name: waiver-reason
+      type: string
+      default: ""
+    - name: waiver-expires
+      type: string
+      default: ""
+    # ── 人工門禁（轉發給 wait-approval）────────────────────────────
+    - name: approval-api-url
+      type: string
+      default: ""
+      description: 空 = ConfigMap 後端；非空 = 外部審批 API
+    - name: approval-api-token-secret
+      type: string
+      default: ""
+    - name: approval-name
+      type: string
+      default: approval-gate
+    - name: approval-namespace
+      type: string
+      default: modelops-pipelines
+    - name: approval-timeout-seconds
+      type: string
+      default: "3600"
+      description: >-
+        等待上限（秒）。approval 移到最後一步後，這個數字代表「人能多晚回應」，
+        300 秒會讓人不在線就逾時；3600 與上游一致。逾時 = 拒絕（fail-closed）。
+    - name: api-fail-threshold
+      type: string
+      default: "5"
+    - name: auto-approve
+      type: string
+      default: "false"
+      description: 僅供自動化自測
+    # ── 部署 / 拆除 ────────────────────────────────────────────────
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+    - name: create-maasmodelref
+      type: string
+      default: "true"
+      description: 是否註冊進 MaaS；沙箱只做評測/smoke test 時設 false
+    - name: deploy-url-preference
+      type: string
+      default: bridge
+      description: >-
+        下游（GATE2 紅隊）打哪個位址：
+        bridge = 沙箱明文橋（預設；garak 驗證不了 service-ca 簽發的憑證，只能走明文入口）；
+        cluster = 叢集內 workload Service（TLS；本叢集的 garak 會因憑證不被信任而卡到 600s）；
+        external = MaaS 對外位址（需 create-maasmodelref=true，否則該路徑沒有後端會 503）。
+    - name: run-teardown
+      type: string
+      default: "true"
+    # ── 兜底清理（finally）────────────────────────────────────────────
+    # teardown 在 tasks 裡（happy path 早釋放資源）；cleanup 在 finally（短路時不漏資源）。
+    # 兩者刻意並存，理由與兩種 status 的讀法見 10-phase1-sandbox/teardown-task.yaml 檔頭。
+    - name: cleanup-fallback-namespace
+      type: string
+      default: ai-sandbox
+      description: 模型定義解析不到 exposure.namespace 時的後備命名空間
+    - name: cleanup-required
+      type: string
+      default: "false"
+      description: true = 兜底清理失敗（含 RBAC／finalizer）讓 run 失敗
+    # ── GATE2（garak 紅隊，轉發給 security-scan-garak）──────────────────
+    # ⚠️ 預設關閉，原因不是「還沒做完」，而是**位置還沒對**：
+    #   本 Pipeline 的人工門禁（wait-approval）在 deploy 之前，紅隊只能在批准後才跑，
+    #   GATE2 因此退化成「事後記錄」而非門禁。
+    #   上游（jhurlocker/ModelOps）是 deploy → security-scan → teardown，
+    #   而人工的 wait-for-approval 在 Phase 2 起點，所以批准者看得到紅隊報告。
+    #   等 approval 移到 Phase 2 起點後，這裡改預設 "true" 即可，Task 不用動。
+    #   決策與現行設計見 docs/design/phase2-staging.md §10.1。
+    - name: run-security-scan
+      type: string
+      default: "true"
+      description: 是否在本次 run 執行 GATE2（garak）。approval 移到最後後預設開啟
+    - name: evalhub-url
+      type: string
+      default: ""
+      description: GATE2 用的 EvalHub 位址；run-security-scan=false 時可留空
+    - name: evalhub-token-secret
+      type: string
+      default: ""
+      description: namespace/secret-name（key=token）；使用者 token 約 24h 過期
+    - name: security-benchmark-id
+      type: string
+      default: quick
+      description: quick 只適合鏈路驗證；正式門禁用 owasp_llm_top10 / avid（30 分鐘以上）
+    - name: security-max-asr
+      type: string
+      default: "0.3"
+    - name: security-required
+      type: string
+      default: "true"
+      description: false = 紅隊只記錄不阻斷（試跑階段建議 false）
+    # ── 審計包 ─────────────────────────────────────────────────────
+    - name: bundle-bucket
+      type: string
+      default: modelops-artifacts
+    - name: bundle-prefix
+      type: string
+      default: runs
+    - name: bundle-required
+      type: string
+      default: "true"
+      description: 審計包上傳失敗是否讓 run 失敗
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+  results:
+    - name: model-name
+      value: $(tasks.resolve-model.results.model-name)
+    - name: gate-result
+      value: $(tasks.compliance-scan.results.gate-result)
+    - name: report-uri
+      value: $(tasks.compliance-scan.results.report-uri)
+    - name: approval-decision
+      value: $(tasks.wait-approval.results.decision)
+    - name: approver
+      value: $(tasks.wait-approval.results.approver)
+    # finally 的 result 要用 finally 前綴（不是 tasks），否則 Tekton 會報 InvalidTaskResultReference
+    - name: bundle-uri
+      value: $(finally.upload-run-bundle.results.bundle-uri)
+    - name: cleanup-status
+      value: $(finally.teardown-fallback.results.cleanup-status)
+  tasks:
+    # ⓪ EvalHub token 前置檢查：一個唯讀 GET，失效就 5 秒失敗，不建任何資源
+    #   （token 約 24h 過期，而它只在 security-scan 提交時才被用到 —— 2026-11-17 三次踩坑）
+    - name: check-evalhub
+      when:
+        - input: $(params.run-security-scan)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: check-evalhub-token
+      params:
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: insecure-tls
+          value: "true"
+
+    # ① 解析模型定義
+    - name: resolve-model
+      runAfter:
+        - check-evalhub
+      taskRef:
+        name: resolve-model
+      workspaces:
+        - name: model-src
+          workspace: model-src
+      params:
+        - name: config-file
+          value: $(params.config-file)
+
+    # ② GATE1：定義合規 + Trivy CVE（超標且無有效 waiver → Task 失敗，流程停在此）
+    - name: compliance-scan
+      runAfter:
+        - resolve-model
+      taskRef:
+        name: compliance-scan
+      workspaces:
+        - name: model-src
+          workspace: model-src
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: config-file
+          value: $(params.config-file)
+        - name: scan-image
+          value: $(params.scan-image)
+        - name: max-critical
+          value: $(params.max-critical)
+        - name: max-high
+          value: $(params.max-high)
+        - name: count-fixable-only
+          value: $(params.count-fixable-only)
+        - name: require-scan-success
+          value: $(params.require-scan-success)
+        - name: waiver-id
+          value: $(params.waiver-id)
+        - name: waiver-approver
+          value: $(params.waiver-approver)
+        - name: waiver-reason
+          value: $(params.waiver-reason)
+        - name: waiver-expires
+          value: $(params.waiver-expires)
+
+    # ③ 部署（Phase 1 全自動：不再需要先批准才部署）
+    - name: deploy-model
+      runAfter:
+        - compliance-scan
+      taskRef:
+        name: deploy-model
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: gateway-name
+          value: $(params.gateway-name)
+        - name: create-maasmodelref
+          value: $(params.create-maasmodelref)
+        # 沙箱評測／紅隊打叢集內 Service：不依賴 MaaS 網關（Phase 3 才需要對外）
+        - name: url-preference
+          value: $(params.deploy-url-preference)
+
+    # ④ GATE2：garak 紅隊（預設開啟）
+    #
+    # 位置刻意放在 deploy 之後、teardown 之前（與上游一致：先有 endpoint 才能掃）。
+    # ⚠️ Tekton 的短路行為：GATE2 失敗時 teardown 不會執行 → 沙箱模型會留著。
+    #    原本只能手動 `oc delete llminferenceservice`（實測 2026-11-12 `7rvng` 就是這樣漏的）。
+    #    現在由 finally 的 teardown-fallback 兜底；它會記 `torn-down`，
+    #    而正常路徑（teardown 跑過）記 `nothing-to-do` —— 從 bundle.json 的 cleanup 欄位就能分辨。
+    - name: security-scan
+      runAfter:
+        - deploy-model
+      when:
+        - input: $(params.run-security-scan)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: security-scan-garak
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        # deploy-model 的 model-url 優先對外 route，其次 cluster-local Service；
+        # 兩者都沒有時它是佔位字串（含空白/括號），Task 會明確報「不是有效位址」而不是掃錯對象
+        - name: model-url
+          value: $(tasks.deploy-model.results.model-url)
+        - name: model-id
+          value: auto
+        - name: evalhub-url
+          value: $(params.evalhub-url)
+        - name: evalhub-token-secret
+          value: $(params.evalhub-token-secret)
+        - name: benchmark-id
+          value: $(params.security-benchmark-id)
+        - name: max-asr
+          value: $(params.security-max-asr)
+        - name: security-required
+          value: $(params.security-required)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+
+    # ⑤ 拆除（可選；正常路徑早釋放，finally 的 teardown-fallback 只做兜底）
+    - name: teardown
+      runAfter:
+        - security-scan
+      when:
+        - input: $(params.run-teardown)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: teardown
+      workspaces:
+        - name: model-src
+          workspace: model-src
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: config-file
+          value: $(params.config-file)
+        # 正常路徑：拆不乾淨要讓 run 失敗（不要帶著髒沙箱繼續等審批）
+        - name: required
+          value: "true"
+
+    # ⑥ 人工門禁（HITL）：批准「推進到 staging」，不是批准「部署到沙箱」
+    #
+    # 為什麼放在最後（見 docs/design/phase2-staging.md §10.1）：
+    #   上游 jhurlocker/ModelOps 的形狀是 Phase 1 全自動跑完（含 garak）→ teardown，
+    #   人工的 wait-for-approval 在 Phase 2 起點，所以批准者看得到紅隊報告。
+    #   本專案把這個 task 放在 Phase 1 尾端，語義相同但不依賴 Phase 2 先存在。
+    #
+    # 放在 teardown **之後** 而不是之前，是刻意的：
+    #   等人批准期間沙箱已經空了，不會為了等一個可能被拒絕的決定而佔著模型。
+    #   切片 A（staging）建好後，把這個 task 原封不動搬到 phase2-staging 的開頭即可。
+    #
+    # 逾時 = 拒絕（fail-closed）：wait-approval 印 `TIMEOUT ... → 視為拒絕`
+    # 並 exit 1，PipelineRun 直接 Failed，不會往下走。預設 3600s。
+    - name: wait-approval
+      runAfter:
+        - teardown
+      taskRef:
+        name: wait-approval
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        # 審批單號 = PipelineRun 名（與 bundle 的 run-id 同一個鍵，事後可對帳）
+        - name: plan-id
+          value: $(context.pipelineRun.name)
+        - name: target-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: requested-by
+          value: tekton-phase1-full
+        # 證據（不參與判定，只給人看）
+        # ⚠️ 目前只有 GATE1。GATE2 的 ASR 還沒帶進來，因為 security-scan 可能被
+        #    when 跳過（run-security-scan=false），引用它的 results 會拿到空值；
+        #    正確做法是由 wait-approval 從 workspace 讀 security.json（檔案推導，
+        #    與本專案既有原則一致），待 V1/V2 流程驗證通過後再補。
+        - name: evidence-gate-result
+          value: $(tasks.compliance-scan.results.gate-result)
+        - name: evidence-report-uri
+          value: $(tasks.compliance-scan.results.report-uri)
+        - name: evidence-critical
+          value: $(tasks.compliance-scan.results.critical-count)
+        - name: evidence-high
+          value: $(tasks.compliance-scan.results.high-count)
+        - name: evidence-waiver
+          value: $(tasks.compliance-scan.results.waiver-applied)
+        # 後端與等待策略
+        - name: approval-api-url
+          value: $(params.approval-api-url)
+        - name: approval-api-token-secret
+          value: $(params.approval-api-token-secret)
+        - name: approval-name
+          value: $(params.approval-name)
+        - name: approval-namespace
+          value: $(params.approval-namespace)
+        - name: timeout-seconds
+          value: $(params.approval-timeout-seconds)
+        - name: api-fail-threshold
+          value: $(params.api-fail-threshold)
+        - name: auto-approve
+          value: $(params.auto-approve)
+
+  # ⑦ 兜底清理 + 審計包：無論成功、拒絕、逾時、GATE1/GATE2 失敗都執行
+  #
+  # ⚠️ 這裡刻意「不引用任何 Task results」：
+  #   Tekton 的 finally 若引用了「沒有執行過的 Task」的 result（GATE1 失敗時 wait-approval 沒跑），
+  #   該 finally 會被列入 skippedTasks 整段跳過 —— 那正好是最需要留檔的情境。
+  #   所以只傳與執行無關的參數，其餘（gate/approval/cleanup 目標）由 Task 從 workspace 檔案推導。
+  #
+  # ⚠️ finally 內的兩個 Task 是**平行**執行，且 Tekton 明確禁止在 finally 用 runAfter：
+  #     admission webhook: "no runAfter allowed under spec.finally"
+  #   （第一版就是這樣被擋下的，2026-11-16 實測）。
+  #   所以順序改用「有限等待」解決：兜底 teardown 寫 cleanup-status.txt，bundle 等到它出現才寫索引。
+  #   兩者都不依賴 runAfter，也都不依賴對方「先啟動」。
+  finally:
+    # ⑧-a 兜底拆除：與 ⑤ 是同一個 Task（唯一刪除實作），差別只在參數：
+    #      required=false（不改寫門禁結論）、respect-run-teardown 透傳（尊重刻意保留）
+    - name: teardown-fallback
+      taskRef:
+        name: teardown
+      workspaces:
+        - name: model-src
+          workspace: model-src
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: config-file
+          value: $(params.config-file)
+        - name: fallback-namespace
+          value: $(params.cleanup-fallback-namespace)
+        - name: required
+          value: $(params.cleanup-required)
+        # run-teardown=false 是「刻意保留」→ 兜底必須讓路，否則留模型排查立刻被刪
+        - name: respect-run-teardown
+          value: $(params.run-teardown)
+        # 只有 finally 這一份寫 cleanup-status.txt（bundle 讀它）；
+        # tasks 路徑那一次不寫，避免 bundle 先讀到「torn-down」而誤判兜底生效
+        - name: write-cleanup-status
+          value: "true"
+
+    # ⑧-b 審計包（含 cleanup 結果；用等待檔案而非 runAfter，原因見上方註解）
+    - name: upload-run-bundle
+      taskRef:
+        name: upload-run-bundle
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        # 狀態變數（不是 result）→ 不會讓 finally 因「result 未初始化」被跳過
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: required
+          value: $(params.bundle-required)
+        # 讓 bundle 能區分「GATE2 本來就沒跑」與「跑了但沒留檔」，並偵測參數矛盾
+        - name: run-security-scan
+          value: $(params.run-security-scan)
+        - name: security-required
+          value: $(params.security-required)

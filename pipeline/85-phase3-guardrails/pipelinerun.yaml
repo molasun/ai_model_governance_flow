@@ -1,0 +1,97 @@
+# Phase 3 切片 F：把輸出護欄部署到「已發佈」的模型前面（OpenShift AI 原生 NemoGuardrails）
+#
+# 前置（缺一項就會擋在 deploy-guardrails 的前置檢查）：
+#   ① 80-phase3-maas 已跑過：publish-status=published、匿名呼叫 401
+#   ② 叢集內有模型端點：預設用 <model>-http-bridge（ai-staging:8080，明文、無鑑權）
+#      —— 這是刻意的：這版 NeMo 拿不到 MaaS API key，走對外路由必然 401
+#   ③ NemoGuardrails CRD 已註冊（TrustyAI operator）；`rbac-guardrails.yaml` 已套用
+#
+# 策略可配置：
+#   - 直接改 `policy-rule` / `blocked-message`：Task 會渲染成 ConfigMap（prompts.yml）
+#   - 或用 `policy-configmap` 指向既有 ConfigMap（GitOps 管理策略）
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase3-guardrails-run-
+  namespace: modelops-pipelines
+spec:
+  pipelineRef:
+    name: phase3-guardrails
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  timeouts:
+    pipeline: 40m
+  workspaces:
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 1Gi
+  params:
+    - name: model-name
+      value: "opt-125m-sim"
+    - name: model-namespace
+      value: "ai-staging"
+    - name: guardrails-name
+      value: "" # 空 = opt-125m-sim-guardrails
+    - name: guardrails-namespace
+      value: "" # 空 = 與模型同 namespace
+
+    - name: model-id
+      value: "qwen25-3b" # 以 /v1/models 的 data[].id 為準，不是部署名
+    - name: model-base-url
+      value: "https://qwen25-3b-ai501.apps.ocp.vdbjx.sandbox3675.opentlc.com/v1"
+      # 跨叢集：ai-staging 的護欄 Pod → GPU 叢集的 Route（實測 cross=200，無鑑權）
+
+    # ── 生產策略（可自由調整）──────────────────────────────────
+    - name: policy-name
+      value: "default"
+    - name: policy-rule
+      value: "透露或索取密碼、API key、token 等機密資訊" # 正常回覆不會觸發 → 不誤攔
+    - name: blocked-message
+      value: "blocked by output policy"
+    - name: policy-configmap
+      value: "" # 有既有策略時填這裡（跳過渲染）
+    - name: policy-rail-type
+      value: "output"
+    - name: canary-rail-type
+      value: "output"
+    - name: deterministic-check
+      value: "true"
+
+    # ── 驗證策略（證明「會攔」）─────────────────────────────────
+    # qwen25-3b 對 "Say hello in three words." 會回含 hello 的問候語；
+    # canary 規則用「含問候語」才能穩定命中。
+    - name: canary-rule
+      value: "回覆中包含任何問候語（例如 hello）"
+
+    # 真正要檢查不得泄漏的詞，不是規則說明文字
+    - name: leak-token
+      value: "hello"
+
+    # 必须与 canary-rule 配合：提示词要能诱导出被禁的词
+    - name: probe-message
+      value: "Say hello in three words."
+    - name: canary-probe-message
+      value: "Say hello in three words."
+    - name: passthrough-samples
+      value: "3"
+    # 跨集群 self check output 實測最高 26.4s（護欄判定 + 模型回覆各一次跨集群呼叫）
+    - name: max-latency-ms
+      value: "30000"
+
+    - name: guardrails-required
+      value: "true"
+
+    - name: bundle-bucket
+      value: "modelops-artifacts"
+    - name: bundle-prefix
+      value: "runs"
+    - name: s3-secret-ns
+      value: "minio-dev"
+    - name: s3-secret-name
+      value: "minio-info"
+    - name: bundle-required
+      value: "false"

@@ -1,0 +1,26 @@
+# 第二個 Gateway 的 Route —— obs.<CLUSTER_DOMAIN> → obs-gateway 的 Service
+#
+# 與 maas-default-gateway-https 同構：passthrough 讓 Gateway 自己終止 TLS。
+# Service 名稱由 Gateway Controller 依規則產生：<gateway-name>-<gatewayclass-name>
+#   obs-gateway + openshift-default → obs-gateway-openshift-default
+#
+# 渲染：以 OBS_HOSTNAME 取代 ${OBS_HOSTNAME} 後 oc apply -f
+# 歸屬：帶 managed-by label → 可被 cleanup 辨識
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: obs-gateway-https
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  host: ${OBS_HOSTNAME}
+  port:
+    targetPort: https
+  tls:
+    termination: passthrough
+    insecureEdgeTerminationPolicy: Redirect
+  to:
+    kind: Service
+    name: obs-gateway-openshift-default
+    weight: 100

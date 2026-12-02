@@ -1,0 +1,37 @@
+# IPAddressPool 模板 —— ${METALLB_IP_RANGE} 由 install_metallb.sh 決定後填入
+#
+# 範圍規則（x.x.x.y，起訖必須同一個 /24）：
+#   x.x.x 由 node InternalIP 自動推導；y 由使用者輸入（互動輸入 y1-y2）
+#   例：node IP 10.10.10.x → 輸入 23-25 → 10.10.10.23-10.10.10.25
+# 非互動環境（stdin 非 TTY）須以 --ip-range <a-b>（或 METALLB_IP_RANGE）明確指定。
+#
+# ⚠️ 本池是「MaaS 專用」——以 serviceAllocation 限定只有 MaaS Gateway 產生的 Service 可取用。
+#    原因：MetalLB 的池子只是「可用範圍宣告」，autoAssign=true 且未設 serviceAllocation 時，
+#    全叢集任何 LoadBalancer Service 都能來領；實測在同一個 /24 上，openshift-storage 的
+#    NooBaa（s3 / iam / sts）會在池子建立的同一秒把 3 個 IP 全部領走，導致 Gateway 的
+#    Service 拿不到 IP、Gateway 永遠停在 Programmed=False（reason=AddressNotAssigned）。
+#    要調整服務對象（例如日後有其他 MaaS 元件需要 IP）時，改這裡的 serviceAllocation。
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識「本專案建立的資源」
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: maas-pool
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  addresses:
+    - ${METALLB_IP_RANGE}
+  autoAssign: true
+  avoidBuggyIPs: false
+  serviceAllocation:
+    # Gateway maas-default-gateway 產生的 Service 位於 openshift-ingress，
+    # 並帶有 label gateway.networking.k8s.io/gateway-name=maas-default-gateway
+    # （由 OpenShift Gateway Controller 自動加上，見 install_gateway.sh Step 6）
+    # 兩個條件是 AND 關係：必須同時符合「在該 namespace」且「帶該 label」
+    namespaces:
+      - openshift-ingress
+    serviceSelectors:
+      - matchLabels:
+          gateway.networking.k8s.io/gateway-name: maas-default-gateway

@@ -1,0 +1,18 @@
+# MinIO 資料卷（模板）：${STORE_SIZE} / ${STORE_SC}
+# 由 install_minio.sh 渲染；storageClassName 必須顯式指定（null 會依賴 default SC 的隱含行為）
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-volume
+  namespace: minio-dev
+  labels:
+    app.kubernetes.io/name: minio
+    app.kubernetes.io/component: object-storage
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ${STORE_SC}
+  resources:
+    requests:
+      storage: ${STORE_SIZE}

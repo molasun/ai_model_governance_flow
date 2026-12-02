@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Phase 7：usage logging 的 MinIO 資料面（僅 dedicated 模式）：S3 後端 + 憑證
+#
+# 前置：Namespace redhat-ods-monitoring 已存在（由 RHOAI 建立）、
+#       loki-operator 已**手動安裝**且 CSV Succeeded（本目錄不含 operator 清單）。
+#
+# ⚠️ LokiStack **不在本清單內**：lokistack.yaml.tmpl 的 `spec.storageClassName` 是 CRD 必填，
+#    需先依叢集 StorageClass 渲染（kustomize 不處理 .tmpl）。請用：
+#      bash scripts/install_observe.sh
+#    或手動：
+#      sed -e 's|${STORAGE_CLASS}|<你的 SC>|g' lokistack.yaml.tmpl | oc apply -f -
+#
+# 若 MinIO 沿用 module/00-minio（minio-dev），連 minio.yaml 也不需要：
+# 腳本會自動偵測（--minio-source auto），只建 bucket 與 minio-secret。
+resources:
+  - minio.yaml
+  - secret-minio-s3.yaml

@@ -1,0 +1,94 @@
+# phase1-sandbox-pipeline —— M1 最小閉環（simulated 模式）
+#
+# 流程：resolve-model → deploy-model →（可選）teardown
+#
+# 對應原版 ModelOps Phase 1 的子集：
+#   原版：compliance-scan(Gate1) → gpu-advisor → apply-gpu-sharing → deploy → security-scan(Gate2) → teardown
+#   M1  ：                                （略）        （略）      deploy →          （略）        → teardown
+#   → 掃描類（Gate1/Gate2）與 GPU 顧問留待 M2/M3；M1 只證明「Task 串接 + 部署 + 回收」可行。
+#
+# 為何 teardown 用 when 控制而不是永遠執行：
+#   預設跑完整閉環（含拆除），證明資源能乾淨回收；
+#   但驗證部署結果時需要「拆之前先看」，所以提供 run-teardown=false 讓 Pipeline 停在部署後。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase1-sandbox
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: M1 Phase 1 Sandbox 最小閉環（simulated：解析 → 部署 → 拆除）
+  # ⚠️ 必須用 taskRunTemplate.serviceAccountName（不是 PipelineRun 頂層的 serviceAccountName）：
+  #   Tekton v1 起，PipelineRun.spec.serviceAccountName 為 deprecated，部分版本會被忽略，
+  #   導致 TaskRun 回退到 config-defaults 的 default-service-account（openshift 預設為 `pipeline`），
+  #   於是 Task 用錯 SA → 所有 oc 操作變成 forbidden。
+  #   在 Pipeline 層宣告可確保無論 PipelineRun 怎麼寫，TaskRun 都用這個 SA。
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      description: 模型定義來源（M1 為 ConfigMap；日後可換 PVC / git / S3）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+      description: 模型定義檔名（workspace 內）
+    - name: run-teardown
+      type: string
+      default: "true"
+      description: 是否執行拆除（false = 停在部署後，方便觀察）
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+    - name: create-maasmodelref
+      type: string
+      default: "true"
+      description: 是否註冊進 MaaS（false = 只建 KServe，供評測/smoke test 直連）
+  results:
+    - name: resolved-model
+      description: 解析出的模型名稱（便於 PipelineRun 層查看）
+      value: $(tasks.resolve-model.results.model-name)
+  tasks:
+    # ① 解析模型定義
+    - name: resolve-model
+      taskRef:
+        name: resolve-model
+      workspaces:
+        - name: model-src
+          workspace: model-src
+      params:
+        - name: config-file
+          value: $(params.config-file)
+
+    # ② 部署到沙箱
+    - name: deploy-model
+      runAfter:
+        - resolve-model
+      taskRef:
+        name: deploy-model
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: gateway-name
+          value: $(params.gateway-name)
+        - name: create-maasmodelref
+          value: $(params.create-maasmodelref)
+
+    # ③ 拆除（可選）
+    - name: teardown
+      runAfter:
+        - deploy-model
+      when:
+        - input: $(params.run-teardown)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: teardown
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)

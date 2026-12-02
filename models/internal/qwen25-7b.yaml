@@ -1,0 +1,36 @@
+# 模式 2：叢集內部部署（vLLM + GPU）
+#
+# ⚠️ 本叢集目前沒有可用的 GPU 節點 → 此檔為「待驗證樣板」，
+#    install_model.sh 會在 Step 0 明確 FAIL 並建議改用 mode: simulated。
+#
+# 配額與授權不在本檔（屬平台治理）：見 models/policies/qwen25-7b.yaml
+#
+# 對應渲染結果（name=qwen25-7b）：
+#   LLMInferenceService  llm/qwen25-7b
+#   MaaSModelRef         llm/qwen25-7b
+#   MaaSAuthPolicy       models-as-a-service/qwen25-7b-access
+#   MaaSSubscription     models-as-a-service/qwen25-7b-<tier>
+#
+# 資源上限：HardwareProfile gpu 的 nvidia.com/gpu maxCount=1
+#   （platform-config/maas/02-rhoai/hardwareprofile.yaml），單模型最多 1 張卡。
+
+model:
+  name: qwen25-7b
+  displayName: "Qwen2.5 7B Instruct"
+  description: "內部 GPU 部署，供部門問答使用"
+  owner: team-ai
+  mode: internal
+
+  source:
+    type: hf
+    uri: hf://Qwen/Qwen2.5-7B-Instruct
+
+  serving:
+    replicas: 1
+    resources:
+      cpu: "4"
+      memory: "16Gi"
+      nvidia.com/gpu: "1"
+
+  exposure:
+    namespace: llm

@@ -1,0 +1,160 @@
+# phase2-approval-gate —— M3：#8 人工門禁接進流程（批准後才部署）
+#
+# 流程：
+#   resolve-model ──▶ wait-approval（人工，阻塞）──▶ deploy-model ──▶ teardown
+#                         │
+#                         └─ rejected / timeout → Task 失敗 → 後續完全不執行
+#
+# 與 GATE 1（合規/CVE）的差別：
+#   GATE 1 是「機器判定，超標即擋」；本 Gate 是「人判定，批准才走」。
+#   兩者是互補的：機器顧客觀事實（漏洞數），人顧上下文（商業價值、時程、風險接受）。
+#
+# 為什麼不在這個 Pipeline 裡直接部署到 ai-staging：
+#   ai-staging 與 staging 的部署清單（GPU / 副本數不同）尚未落地，
+#   先用既有、已驗證的 deploy-model（ai-sandbox）證明「門禁 → 部署」的因果關係；
+#   等 staging Task 就緒，只需把 deploy-model 換掉，門禁邏輯不動。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase2-approval-gate
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: M3 Phase 2 起點 — 人工門禁（批准後才部署，拒絕/逾時即停）
+  # ⚠️ 必須用 taskRunTemplate.serviceAccountName（Tekton v1 起頂層 serviceAccountName 已 deprecated）
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      description: 模型定義來源（ConfigMap / PVC）
+    - name: artifacts
+      description: 審批記錄等中間產物（emptyDir）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+    - name: approval-name
+      type: string
+      default: approval-gate
+      description: 審批 ConfigMap 名稱（審批者建立/更新）
+    - name: approval-namespace
+      type: string
+      default: modelops-pipelines
+    - name: approval-api-url
+      type: string
+      default: ""
+      description: 外部審批 API base URL（空 = 用 ConfigMap 模式）
+    - name: approval-api-token-secret
+      type: string
+      default: ""
+      description: 選用，namespace/secret-name（key=token）
+    - name: api-fail-threshold
+      type: string
+      default: "5"
+      description: API 連續失敗次數上限（達到即失敗）
+    - name: target-namespace
+      type: string
+      default: ai-staging
+      description: 審批內容對應的部署目標（寫入 API payload）
+    - name: approval-timeout-seconds
+      type: string
+      default: "600"
+      description: 等待人工審批的上限（逾時視為拒絕）
+    - name: auto-approve
+      type: string
+      default: "false"
+      description: 僅供自動化自測；正式路徑必須 false
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+    - name: create-maasmodelref
+      type: string
+      default: "true"
+      description: 是否註冊進 MaaS（false = 只建 KServe）
+    - name: run-teardown
+      type: string
+      default: "true"
+  results:
+    - name: model-name
+      value: $(tasks.resolve-model.results.model-name)
+    - name: approval-decision
+      value: $(tasks.wait-approval.results.decision)
+    - name: approver
+      value: $(tasks.wait-approval.results.approver)
+  tasks:
+    # ① 解析模型定義（複用 M1 的 Task）
+    - name: resolve-model
+      taskRef:
+        name: resolve-model
+      workspaces:
+        - name: model-src
+          workspace: model-src
+      params:
+        - name: config-file
+          value: $(params.config-file)
+
+    # ② 人工門禁：Pipeline 在此停住（Task 執行中，輪詢審批 ConfigMap）
+    - name: wait-approval
+      runAfter:
+        - resolve-model
+      taskRef:
+        name: wait-approval
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: approval-name
+          value: $(params.approval-name)
+        - name: approval-namespace
+          value: $(params.approval-namespace)
+        - name: timeout-seconds
+          value: $(params.approval-timeout-seconds)
+        - name: approval-api-url
+          value: $(params.approval-api-url)
+        - name: approval-api-token-secret
+          value: $(params.approval-api-token-secret)
+        - name: api-fail-threshold
+          value: $(params.api-fail-threshold)
+        - name: target-namespace
+          value: $(params.target-namespace)
+        # plan-id 必須由 Pipeline 顯式給：用 PipelineRun 名當審批單號，
+        # 讓「一個 run ↔ 一張審批單」對得上（Task 內預設 taskRun 名，與 PipelineRun 不同）
+        - name: plan-id
+          value: $(context.pipelineRun.name)
+        - name: auto-approve
+          value: $(params.auto-approve)
+
+    # ③ 批准後才部署（wait-approval 失敗時，這裡根本不會被觸發）
+    - name: deploy-model
+      runAfter:
+        - wait-approval
+      taskRef:
+        name: deploy-model
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: gateway-name
+          value: $(params.gateway-name)
+        - name: create-maasmodelref
+          value: $(params.create-maasmodelref)
+
+    # ④ 拆除（可選）
+    - name: teardown
+      runAfter:
+        - deploy-model
+      when:
+        - input: $(params.run-teardown)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: teardown
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)

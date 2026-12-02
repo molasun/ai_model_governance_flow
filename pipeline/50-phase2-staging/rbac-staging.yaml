@@ -1,0 +1,68 @@
+# Phase 2 · Staging 的命名空間與 Pipeline 權限（切片 A 前置）
+#
+# 與 10-phase1-sandbox/rbac-sandbox.yaml 同構，只換命名空間。刻意分開的理由：
+#   staging 是「已批准模型」的去處，權限邊界應該獨立 —— 之後可能只給部分 pipeline 用。
+#
+# ⚠️ 標籤必須與 ai-sandbox 一致（實測 2026-11-18）：
+#   maas.opendatahub.io/gateway-access: "true"  → MaaSModelRef 的 HTTPRoute 才掛得上 Gateway
+#   opendatahub.io/dashboard / generated-namespace → RHOAI Dashboard 才看得到這個專案
+#
+# ⚠️ ClusterRole `pipeline-namespace-reader`（讀取 namespace）已由 rbac-sandbox.yaml 建立，
+#   這裡不重複定義；若你只套用本檔，Task 內 `oc get namespace ai-staging` 會 forbidden
+#   → 被誤判成「命名空間不存在」。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    maas.opendatahub.io/gateway-access: "true"
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/generated-namespace: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-model-deployer
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["llminferenceservices", "llminferenceservices/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["maas.opendatahub.io"]
+    resources: ["maasmodelrefs", "maasmodelrefs/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "secrets"]
+    verbs: ["get", "list", "watch"]
+  # 明文橋（url-preference=bridge）：staging 的評測同樣由 EvalHub 發起，
+  #   一樣驗不了 service-ca 憑證 → 需要同一個入口機制
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # 切片 B（grant-model-access）：建立/更新 RoleBinding 給被授權者。
+  #   刻意不給 rolebindings 的 delete —— 收回授權應該是顯式動作，不該由 pipeline 順手做掉。
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-model-deployer
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-model-deployer
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

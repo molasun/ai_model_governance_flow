@@ -1,0 +1,68 @@
+# Phase 3 發佈所需的 RBAC（最小範圍）
+#
+# 為什麼需要：`publish-maas` 要
+#   ① 在模型所在 ns 建立/更新 MaaSModelRef
+#   ② 在 models-as-a-service 建立/更新 MaaSAuthPolicy 與 MaaSSubscription
+#   ③ 讀 MaaSModelRef 的 status 判斷 Ready
+# 這些資源不在 pipeline 既有 Role 的範圍內，缺了會回 Forbidden。
+#
+# 注意兩點：
+#   1. `models-as-a-service` 是**平台命名空間**。把寫入權給 pipeline SA 是一個治理決定：
+#      它代表「流水線可以開放/關閉模型對外」。若你的環境不接受，改成
+#      「流水線只產出 YAML、由人 apply」（把 publish-maas 的 apply 改成輸出+人工套用）。
+#   2. 這裡刻意**不給** delete：下架應該由人明確執行，避免 pipeline 意外收回對外服務。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: modelops-maas-publisher
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: ["maas.opendatahub.io"]
+    resources: ["maasmodelrefs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: modelops-maas-publisher
+  namespace: ai-staging
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: modelops-maas-publisher
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: modelops-maas-governance
+  namespace: models-as-a-service
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+rules:
+  - apiGroups: ["maas.opendatahub.io"]
+    resources: ["maasauthpolicies", "maassubscriptions"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: modelops-maas-governance
+  namespace: models-as-a-service
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: modelops-maas-governance
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner
+    namespace: modelops-pipelines

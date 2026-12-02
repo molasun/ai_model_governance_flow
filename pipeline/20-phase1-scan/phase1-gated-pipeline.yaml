@@ -1,0 +1,151 @@
+# phase1-sandbox-gated —— M2：加入 GATE 1 的 Phase 1 流程
+#
+# 與 M1（phase1-sandbox）的差異：
+#   多了 compliance-scan（GATE 1），插在 resolve-model 與 deploy-model 之間。
+#   刻意「先掃再部署」——與原版 ModelOps 一致：制品不合規就不該進叢集。
+#
+# 流程：resolve-model → compliance-scan(GATE1) → deploy-model → teardown
+#
+# GATE 語義：compliance-scan 失敗 → Tekton 停止 → 後續 deploy/teardown 不執行。
+#   （注意：teardown 不會跑，因為 deploy 也沒跑，沙箱本來就沒東西可拆。）
+#
+# 為何另建一個 Pipeline 而不是改 M1 的：
+#   M1 已驗證通過，保留為「最小可跑版本」；M2 加 Gate 後行為不同（可能失敗），
+#   兩者並存便於對照「有 Gate / 無 Gate」的差異，也方便回歸測試。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase1-sandbox-gated
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: M2 Phase 1（含 GATE 1 合規/漏洞掃描）
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      description: 模型定義來源（ConfigMap / PVC）
+    - name: artifacts
+      description: 掃描產物暫存（emptyDir）
+  params:
+    - name: config-file
+      type: string
+      default: model.yaml
+    - name: run-teardown
+      type: string
+      default: "true"
+    - name: gateway-name
+      type: string
+      default: maas-default-gateway
+    - name: scan-image
+      type: string
+      default: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1
+    - name: max-critical
+      type: string
+      default: "0"
+    - name: max-high
+      type: string
+      default: "999"
+    - name: count-fixable-only
+      type: string
+      default: "true"
+      description: GATE 只計「有修補版本」的漏洞（false 則全量計數）
+    - name: require-scan-success
+      type: string
+      default: "true"
+      description: 掃描未成功（DB/磁碟/網路）時直接 FAIL，避免 0 漏洞被誤當安全
+    # 例外（waiver）：閾值不動，超標時靠這四欄決定是否放行（缺一即無效、到期即失效）
+    - name: waiver-id
+      type: string
+      default: ""
+    - name: waiver-approver
+      type: string
+      default: ""
+    - name: waiver-reason
+      type: string
+      default: ""
+    - name: waiver-expires
+      type: string
+      default: ""
+  results:
+    - name: gate-result
+      value: $(tasks.compliance-scan.results.gate-result)
+    - name: report-uri
+      value: $(tasks.compliance-scan.results.report-uri)
+    - name: waiver-applied
+      value: $(tasks.compliance-scan.results.waiver-applied)
+  tasks:
+    # ① 解析模型定義
+    - name: resolve-model
+      taskRef:
+        name: resolve-model
+      workspaces:
+        - name: model-src
+          workspace: model-src
+      params:
+        - name: config-file
+          value: $(params.config-file)
+
+    # ② GATE 1：合規 + 漏洞掃描（失敗即停）
+    - name: compliance-scan
+      runAfter:
+        - resolve-model
+      taskRef:
+        name: compliance-scan
+      workspaces:
+        - name: model-src
+          workspace: model-src
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: config-file
+          value: $(params.config-file)
+        - name: scan-image
+          value: $(params.scan-image)
+        - name: max-critical
+          value: $(params.max-critical)
+        - name: max-high
+          value: $(params.max-high)
+        - name: count-fixable-only
+          value: $(params.count-fixable-only)
+        - name: require-scan-success
+          value: $(params.require-scan-success)
+        - name: waiver-id
+          value: $(params.waiver-id)
+        - name: waiver-approver
+          value: $(params.waiver-approver)
+        - name: waiver-reason
+          value: $(params.waiver-reason)
+        - name: waiver-expires
+          value: $(params.waiver-expires)
+
+    # ③ 部署（僅在 GATE 通過後）
+    - name: deploy-model
+      runAfter:
+        - compliance-scan
+      taskRef:
+        name: deploy-model
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)
+        - name: gateway-name
+          value: $(params.gateway-name)
+
+    # ④ 拆除
+    - name: teardown
+      runAfter:
+        - deploy-model
+      when:
+        - input: $(params.run-teardown)
+          operator: in
+          values: ["true"]
+      taskRef:
+        name: teardown
+      params:
+        - name: model-name
+          value: $(tasks.resolve-model.results.model-name)
+        - name: model-namespace
+          value: $(tasks.resolve-model.results.model-namespace)

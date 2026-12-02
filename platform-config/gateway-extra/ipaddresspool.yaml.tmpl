@@ -1,0 +1,32 @@
+# 第二個 Gateway（observability 入口）的專用 IP 池
+#
+# 為什麼獨立於 maas-pool：
+#   驗證「MetalLB L2 下多池 + 多 Gateway 各用各的 IP」的可行性。
+#   與 maas-pool 同網段但不同位址段，且以 serviceAllocation 精準鎖定
+#   只有本 Gateway（obs-gateway）產生的 Service 才能領取，避免互相搶 IP。
+#
+# 使用前：把 ${OBS_IP_RANGE} 換成實際位址，例如 x.x.x.60-x.x.x.69
+#   （必須與 maas-pool 的 x.x.x.23-25 不重疊，且同一個 /24、與 node InternalIP 同網段）。
+#
+# 管理標記：app.kubernetes.io/managed-by —— cleanup.sh 據此辨識歸屬
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: obs-pool
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  addresses:
+    - ${OBS_IP_RANGE}
+  autoAssign: true
+  avoidBuggyIPs: false
+  serviceAllocation:
+    # 只服務第二個 Gateway 的 Service（namespace=openshift-ingress，
+    # 且帶 label gateway.networking.k8s.io/gateway-name=obs-gateway）。
+    # 兩個條件是 AND 關係，與 maas-pool 的隔離方式一致。
+    namespaces:
+      - openshift-ingress
+    serviceSelectors:
+      - matchLabels:
+          gateway.networking.k8s.io/gateway-name: obs-gateway

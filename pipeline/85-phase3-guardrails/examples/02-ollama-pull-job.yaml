@@ -1,0 +1,52 @@
+# 範例 A（續）：把模型拉進 Ollama（一次性 Job）
+#
+# 為什麼用 Job 而不是 initContainer：
+#   ollama 的 pull 需要 server 正在跑；initContainer 在 server 啟動前執行，會連不上。
+#   Job 在 Deployment Ready 之後執行，職責清楚，也可以重跑（冪等）。
+#
+# 用法：
+#   oc apply -f 02-ollama-pull-job.yaml
+#   oc logs -f job/ollama-pull -n ai-staging     # 看到 success 即可
+#
+# 換模型：改 args 裡的 `qwen2.5:0.5b`（越小越快；0.5b ≈ 400MB）
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ollama-pull
+  namespace: ai-staging
+  labels:
+    app: ollama-pull
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: ollama-pull
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: pull
+          image: curlimages/curl:latest
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              U=http://guardrails-model.ai-staging.svc.cluster.local:11434
+              echo "== 等 Ollama 就緒 =="
+              i=0
+              until curl -s -m 5 "$U/api/tags" >/dev/null; do
+                i=$((i + 1)); [ "$i" -gt 60 ] && { echo "ERROR: Ollama 60s 內未就緒" >&2; exit 1; }
+                sleep 5
+              done
+              echo "== 拉模型 qwen2.5:0.5b（約 400MB，首次 1~3 分鐘）=="
+              curl -s -X POST "$U/api/pull" -d '{"model":"qwen2.5:0.5b"}' | tail -2
+              echo "== 確認已載入 =="
+              curl -s "$U/api/tags" | head -c 300; echo
+              echo "OK"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi

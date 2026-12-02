@@ -1,0 +1,90 @@
+# DataScienceCluster —— RHOAI 3.5 組件開關配置（OCP 4.22 + RHOAI 3.5）
+#
+# 治理說明：default-dsc 由 RHOAI operator 建立與管理，本檔為「配置覆蓋」（merge 語義，
+#           叢集既有的其他組件欄位不會被刪除）。
+#   - **刻意不加 managed-by label**：刪除 DSC 會拆除整個 RHOAI，cleanup 絕不可刪。
+#   - 改用 modified-by annotation（governance.modelops/modified-by）：宣告「本流程改過
+#     此資源」，cleanup 的 maas 模組據此把「與 MaaS 直接相關的開關」還原
+#     （aigateway.modelsAsAService → Removed，讓 operator 回收 MaaS API 與 gateway ns）。
+#     其餘組件開關（本檔為整份清單 merge 覆蓋、原值未記錄）不逐欄還原，cleanup 以 WARN 列出。
+#
+# ⚠️ 兩個關鍵坑（來自 guide 實測）：
+#   1. llamastackoperator 必須顯式 Removed：若保持 Managed（或 DSC 已存在時欄位默認
+#      Managed），operator 會拒絕 ogx 模組（"LlamaStackOperator is set to Managed; it
+#      has been deprecated..."），導致 runlevel 32 整批組件安裝中止——aigateway/
+#      mlflowoperator 的 CRD 永遠不會註冊，maas-api 不部署，即使 modelsAsService 顯示
+#      Managed。ogx 與 llamastack 互斥，3.5 以 ogx 取代。
+#   2. MaaS 開關在 aigateway.modelsAsAService（3.5+）；3.4 的位置是 kserve.modelsAsService，
+#      不可混用——本清單僅適用 3.5。
+#
+# 安裝完成訊號：aigateway/modelsAsAService 就緒後註冊 MaaS CRD
+#               （maasmodelrefs.maas.opendatahub.io 等），install_maas.sh Step 6 據此等待。
+kind: DataScienceCluster
+apiVersion: datasciencecluster.opendatahub.io/v2
+metadata:
+  name: default-dsc
+  labels:
+    app.kubernetes.io/name: datasciencecluster
+  annotations:
+    # 「修改既有資源」的歸屬標記（cleanup 依此還原 MaaS 開關；不使用 managed-by label）
+    governance.modelops/modified-by: ai-model-governance-flow
+spec:
+  components:
+    # -- AI Pipelines (Kubeflow Pipelines) --
+    aipipelines:
+      managementState: Managed
+    # -- RHOAI Dashboard --
+    dashboard:
+      managementState: Managed
+    # -- Feast Operator (feature store) --
+    feastoperator:
+      managementState: Managed
+    # -- AI Gateway (MaaS modularization, RHOAI 3.5+) —— MaaS 核心 --
+    aigateway:
+      managementState: Managed
+      modelsAsAService:
+        managementState: Managed
+    # -- KServe (model serving) --
+    kserve:
+      managementState: Managed
+      nim:
+        managementState: Managed
+      rawDeploymentServiceConfig: Headed
+    # -- Kueue (job queueing) --
+    kueue:
+      defaultClusterQueueName: default
+      defaultLocalQueueName: default
+      managementState: Removed
+    # -- OGX (required for GenAI Studio / Playground) --
+    ogx:
+      managementState: Managed
+    # -- LlamaStack Operator: DEPRECATED (3.5 由 ogx 取代) —— 必須 Removed，見檔頭說明 --
+    llamastackoperator:
+      managementState: Removed
+    # -- MLflow Operator --
+    mlflowoperator:
+      managementState: Managed
+    # -- Model Registry --
+    modelregistry:
+      managementState: Managed
+      registriesNamespace: rhoai-model-registries
+    # -- Ray (distributed computing) --
+    ray:
+      managementState: Managed
+    # -- Trainer --
+    trainer:
+      managementState: Removed
+    # -- Training Operator --
+    trainingoperator:
+      managementState: Managed
+    # -- TrustyAI (evaluation) --
+    trustyai:
+      eval:
+        lmeval:
+          permitCodeExecution: deny
+          permitOnline: deny
+      managementState: Managed
+    # -- Workbenches (Jupyter notebooks) --
+    workbenches:
+      managementState: Managed
+      workbenchNamespace: rhods-notebooks

@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 02：Authorino TLS
+#
+# ⚠️ 本目錄兩個檔案都是「patch 片段」（非完整資源），由 install_gateway.sh 以 oc patch 套用：
+#     service-annotation.yaml → Service 加註解（觸發 service-ca 簽發憑證）
+#     authorino-patch.yaml    → Authorino CR 開啟 TLS listener
+#
+#   同一階段的第三步（Authorino Deployment 的 CA bundle env：SSL_CERT_FILE /
+#   REQUESTS_CA_BUNDLE → service-ca bundle）沒有對應 manifest，由 install_gateway.sh
+#   Step 3b 以 `oc set env` 套用、cleanup.sh 以 `oc set env ... -` 還原
+#   （Deployment 由 authorino-operator 管理，不宜整份 apply 覆蓋）。
+#
+#   故此處無 kustomize resources（patch 片段不能用 oc apply 套用）。
+resources: []

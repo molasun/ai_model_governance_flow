@@ -1,0 +1,33 @@
+# Route —— 讓 maas.<CLUSTER_DOMAIN>（*.apps 泛域名 → OpenShift Router）轉到 Gateway
+#
+# 為什麼需要：
+#   Gateway 的 Service（maas-default-gateway-openshift-default）是 LoadBalancer，
+#   但用戶端一般用 maas.<CLUSTER_DOMAIN> 這個「Router 網域」訪問（DNS 指向 router IP）。
+#   沒有這條 Route，router 找不到匹配 host → 回預設 503 頁
+#   「Application is not available」（不是 MaaS 故障）。
+#
+# TLS 模式：passthrough
+#   Gateway 的 https listener 自己以 ${CERT_NAME}（預設 router-certs-default）終止 TLS，
+#   所以 router 只做四層轉發（passthrough），不可改成 terminate/reencrypt
+#   （會與 Gateway 憑證鏈衝突，出現 TLS handshake 失敗）。
+#
+# 渲染：install_gateway.sh 以 MAAS_HOSTNAME 取代 ${MAAS_HOSTNAME} 後 `oc apply -f`
+# 歸屬：帶 managed-by label → cleanup.sh 的 gateway 模組可識別並刪除
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: maas-default-gateway-https
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  host: ${MAAS_HOSTNAME}
+  port:
+    targetPort: https
+  tls:
+    termination: passthrough
+    insecureEdgeTerminationPolicy: Redirect
+  to:
+    kind: Service
+    name: maas-default-gateway-openshift-default
+    weight: 100

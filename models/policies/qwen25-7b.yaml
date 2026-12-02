@@ -1,0 +1,16 @@
+# 治理設定：內部 GPU 模型 Qwen2.5 7B（平台維護）
+#
+# 對應模型：models/internal/qwen25-7b.yaml
+#
+# GPU 模型只有 1 個副本，吞吐有限 → 用 custom tier 限流，避免單一使用者打滿。
+# tokens/min 的單位是「每個時間窗的 token 數」，與副本數無關。
+
+policy:
+  model: qwen25-7b
+  tier: custom
+  groups:
+    - system:authenticated
+  users: []
+  tokenRateLimit:
+    limit: 300
+    window: 1m

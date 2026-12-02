@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 02：IP 位址池與 L2 宣告
+#
+# 注意：IPAddressPool 的 addresses 需先取得 node IP 再由使用者決定（x.x.x.y），
+#       故不列於此，由 install_metallb.sh 從 ipaddresspool.yaml.tmpl 渲染後
+#       以 `oc apply -f` 套用。此處僅管理靜態的 L2Advertisement。
+resources:
+  - l2advertisement.yaml

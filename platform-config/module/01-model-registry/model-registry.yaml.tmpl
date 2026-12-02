@@ -1,0 +1,61 @@
+# Model Registry 實例（模板：${PG_PASSWORD} / ${MANAGED_VAL} 由 install_model_registry.sh 代入）
+#
+# 與原始清單的差異：
+#   - skipDBCreation: true —— 資料庫已由 PG 映像的 POSTGRESQL_DATABASE 建立，
+#     設 false 會讓 operator 再嘗試 CREATE DATABASE（對已存在的庫報錯）
+#   - 補上 managed-by 標籤，供 cleanup.sh 的 is_managed/safe_delete 判定
+#   - 密碼由同一個變數渲染 → 與 model-registries-db 內的 PG 密碼保證一致
+#     （這是原本最容易出錯的地方：兩份 Secret 各寫一次密碼）
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: user-registry-db
+  namespace: rhoai-model-registries
+  labels:
+    app.kubernetes.io/name: user-registry
+    app.kubernetes.io/component: database-credentials
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+  annotations:
+    template.openshift.io/expose-database_name: '{.data[''database-name'']}'
+    template.openshift.io/expose-password: '{.data[''database-password'']}'
+    template.openshift.io/expose-username: '{.data[''database-user'']}'
+type: Opaque
+stringData:
+  database-name: registry
+  database-password: "${PG_PASSWORD}"
+  database-user: registry
+---
+apiVersion: modelregistry.opendatahub.io/v1beta1
+kind: ModelRegistry
+metadata:
+  name: user-registry
+  namespace: rhoai-model-registries
+  labels:
+    app.kubernetes.io/name: user-registry
+    app.kubernetes.io/part-of: ai-model-governance-flow
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+  annotations:
+    openshift.io/display-name: user-registry
+    openshift.io/description: 由 ai-model-governance-flow 建立的模型登錄（demo）
+spec:
+  grpc:
+    port: 9090
+  rest:
+    port: 8080
+    serviceRoute: disabled
+  kubeRBACProxy:
+    port: 8443
+    routePort: 443
+    serviceRoute: enabled
+  postgres:
+    host: user-registry-db.model-registries-db.svc.cluster.local
+    port: 5432
+    database: registry
+    username: registry
+    sslMode: disable
+    # 資料庫已存在（PG 映像初始化），不讓 operator 再建一次
+    skipDBCreation: true
+    passwordSecret:
+      name: user-registry-db
+      key: database-password

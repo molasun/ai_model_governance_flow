@@ -1,0 +1,9 @@
+# 選配：Limitador 的 Redis 持久化後端
+# 獨立 namespace，避免與 Kuadrant 系統元件混在一起（Redis 只是資料面）
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redis-limitador
+  labels:
+    app.kubernetes.io/part-of: maas-observability
+    app.kubernetes.io/managed-by: ai-model-governance-flow

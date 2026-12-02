@@ -1,0 +1,55 @@
+# Gateway 模板 —— 由 install.sh 以實際叢集資訊渲染後套用
+#   ${MAAS_HOSTNAME}：maas.<CLUSTER_DOMAIN>，例 maas.apps.cluster-xxxx.dyn.redhatworkshops.io
+#   ${CERT_NAME}    ：ingresscontroller default 的 defaultCertificate.name（預設 router-certs-default）
+#
+# 兩個監聽器（http/https）的 allowedRoutes 使用 label selector，
+# 只有帶 maas.opendatahub.io/gateway-access: "true" 標籤的 namespace 才能掛 HTTPRoute。
+#
+# ⚠️ spec.infrastructure.parametersRef 指向的 ConfigMap（maas-gateway-options）必須先存在：
+#    parametersRef 只在 Gateway 建立／重新協調時套用，ConfigMap 晚到 → istio-proxy 停在預設 1Gi
+#    → Kuadrant wasm-shim 載入失敗（fail closed）→ 所有請求 503 wasm_fail_stream。
+#    故先套用 03-gateway-resources/ 再套用本檔；install_gateway.sh Step 5→Step 6 已保證此順序。
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: maas-default-gateway
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+  annotations:
+    opendatahub.io/managed: "false"
+    security.opendatahub.io/authorino-tls-bootstrap: "true"
+spec:
+  gatewayClassName: openshift-default
+  infrastructure:
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: maas-gateway-options
+  listeners:
+    - name: http
+      hostname: ${MAAS_HOSTNAME}
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              maas.opendatahub.io/gateway-access: "true"
+    - name: https
+      hostname: ${MAAS_HOSTNAME}
+      port: 443
+      protocol: HTTPS
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              maas.opendatahub.io/gateway-access: "true"
+      tls:
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: ${CERT_NAME}
+        mode: Terminate

@@ -1,0 +1,124 @@
+# 完整 Phase 1 觸發範例（ConfigMap 審批後端 + run 級審計包）
+#
+# ⚠️ 用 oc create（generateName），不可用 oc apply。
+#
+# 流程（2026-11-12 起）：
+#   resolve → compliance(GATE1) → deploy → security-scan(GATE2) → teardown → wait-approval
+#   人工門禁在**最後一步**，批准的是「推進到 staging」，不是「部署到沙箱」。
+#
+# 執行後 Pipeline 會停在 wait-approval（此時沙箱已掃完／已拆），在另一個終端批准
+# （plan-id 必填 = 本 PipelineRun 名，否則視為舊 run 殘留的審批、不算數）：
+#   PLAN=$(oc get pipelinerun -n modelops-pipelines --sort-by=.metadata.creationTimestamp \
+#           -o jsonpath='{.items[*].metadata.name}' | tr ' ' '\n' | tail -1)
+#   oc create configmap approval-gate -n modelops-pipelines \
+#     --from-literal=plan-id="$PLAN" \
+#     --from-literal=decision=approved --from-literal=approver="$(oc whoami)" \
+#     --from-literal=comment="LGTM" --dry-run=client -o yaml | oc apply -f -
+#
+# 想驗證「拒絕/逾時也會留下審計包」：把 decision 改成 rejected，或什麼都不做等逾時，
+# 然後看 s3://modelops-artifacts/runs/<model>/<pipelinerun-name>/bundle.json
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase1-full-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: phase1-full
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      configMap:
+        name: model-definition
+    # ⚠️ 必須用 volumeClaimTemplate（或共用 PVC），不能用 emptyDir：
+    #   Tekton 的 emptyDir binding 是「每個 TaskRun 各自一個空目錄」，
+    #   上一個 Task 寫的檔案下一個 Task 看不到 → finally 的審計包只會收到 bundle.json。
+    #   volumeClaimTemplate 由 Tekton 為整條 PipelineRun 建一張 PVC，所有 TaskRun 共用。
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            # 8Gi 不是隨意抓的：Trivy 漏洞 DB 解壓後約 1GB，加上 cache 與報告，
+            # 1Gi 會在 `trivy.db` 寫入時直接 ENOSPC（實測 2026-11-06 踩到）。
+            # trivy-scan 結束時會 rm -rf trivy-cache 回收空間。
+            requests:
+              storage: 8Gi
+          # storageClassName: <你的 StorageClass>   # 留空 = 叢集預設 StorageClass
+  params:
+    - name: config-file
+      value: model.yaml
+    # GATE1：政策維持嚴格，超標走 waiver（見 20-phase1-scan/README.md）
+    - name: max-critical
+      value: "0"
+    - name: max-high
+      value: "999"
+    - name: count-fixable-only
+      value: "true"
+    - name: waiver-id
+      value: "WAIVER-2026-011"
+    - name: waiver-approver
+      value: "platform-team@example.com"
+    - name: waiver-reason
+      value: "v0.7.1 基礎映像未重建；10 個 CRITICAL 上游已有修補"
+    - name: waiver-expires
+      value: "2026-12-31"
+    # 是否註冊進 MaaS。沙箱階段 false：只建 KServe，評測／紅隊直打 workload Service。
+    - name: create-maasmodelref
+      value: "false"
+    # 下游（GATE2）打哪個位址。必須與 create-maasmodelref 一致：
+    #   false + cluster  → 打叢集內 Service（TLS，憑證由 service-ca 簽發）
+    #   false + bridge   → 打沙箱明文橋（GATE2 的 garak 驗證不了 service-ca 憑證，本檔預設）
+    #   true  + external → 打 MaaS 網關（Phase 3 對外服務）
+    #   false + external → 網關對該路徑沒有後端 → 穩定 503（2026-11-16 實測，重試 300s 也不會好）
+    - name: deploy-url-preference
+      value: "bridge"
+    # ── GATE2（garak 紅隊）────────────────────────────────────────────
+    # 預設開啟。缺 evalhub-url 或 token secret 會直接 GATE2 FAIL，
+    # 所以這兩個一定要給（或明確把 run-security-scan 設 false）。
+    - name: run-security-scan
+      value: "true"
+    - name: evalhub-url
+      value: "https://evalhub-evalhub.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: evalhub-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    - name: security-benchmark-id
+      value: "quick" # quick 只適合測通流程；正式門禁改 owasp_llm_top10 / avid
+    - name: security-max-asr
+      value: "0.3"
+    # ⚠️ 這個值必須固定寫在這裡，不要每次手改 —— 2026-11-12 三條 run 就是因為
+    #    「兩條 false、一條 true」而讓「拒絕情境」被 GATE2 搶先擋掉，白跑一輪。
+    #    false = 只記錄不阻斷（GATE2 尚未能穩定取到 ASR 時用它跑核准／拒絕路徑）
+    #    true  = 真門禁（GATE2 失敗 → run 停在 security-scan；此時 teardown 被短路，
+    #            由 finally 的 teardown-fallback 兜底，bundle 的 cleanup.status=torn-down）
+    - name: security-required
+      value: "true"
+    # ── 人工門禁（現在是最後一步：批准「推進到 staging」）──────────────
+    # 3600s 與上游一致。逾時 = 拒絕（fail-closed），PipelineRun 直接 Failed。
+    - name: approval-timeout-seconds
+      value: "120"
+    - name: approval-api-url
+      value: "" # 留空 = ConfigMap 後端；填 URL = 外部審批 API
+    - name: auto-approve
+      value: "true"
+    # 審計包
+    - name: bundle-required
+      value: "true"
+    - name: run-teardown
+      value: "true"
+    # ── 兜底清理（finally）────────────────────────────────────────────
+    # teardown 在 tasks 裡（happy path 早釋放）；cleanup 在 finally（短路時不漏資源），
+    # 兩者並存。預設 required=false：清理失敗只記 cleanup.status=failed，不改寫門禁結論。
+    - name: cleanup-required
+      value: "false"
+    - name: cleanup-fallback-namespace
+      value: "ai-sandbox"
+    # ── 驗證矩陣（改上面三處即可切換，不要再手改 Task）──────────────────
+    # A 核准：security-required=false → 寫 decision=approved
+    # B 拒絕：security-required=false → 寫 decision=rejected
+    # C GATE2 擋下：security-required=true（本檔預設）→ 什麼都不寫
+    # D 逾時：security-required=false → 等 approval-timeout-seconds 到
+    # 每條 run 的判據見 VERIFICATION.md §4.6.1

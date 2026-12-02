@@ -1,0 +1,22 @@
+# 目標平台：OpenShift Container Platform 4.22 + Red Hat OpenShift AI 3.5
+# PostgreSQL Service
+#
+# 供 MaaS API（位於 redhat-ai-gateway-infra）以跨命名空間位址連線：
+#   postgres.redhat-ods-applications.svc:5432
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: redhat-ods-applications
+  labels:
+    app: postgres
+    purpose: poc
+    # 管理標記：cleanup.sh 依此辨識「本專案建立的資源」（缺此標記會被保護跳過不刪）
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432

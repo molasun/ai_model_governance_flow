@@ -1,0 +1,114 @@
+# Phase 2 切片 A 的觸發範例：把已批准的模型部署到 ai-staging
+#
+# 前置：
+#   oc apply -f rbac-staging.yaml            # 建 ai-staging + Role/RoleBinding
+#   oc apply -f ../10-phase1-sandbox/teardown-task.yaml          # finally 用到
+#   oc apply -f ../40-phase1-full/upload-run-bundle-task.yaml
+#   oc apply -f phase2-staging-pipeline.yaml
+#
+# 注意：這條 pipeline **不會**再問一次批准（見 docs/design/phase2-staging.md §10.1）。
+#       它假設你已完成 Phase 1 的 approval（批准推進 staging）。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase2-staging-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: phase2-staging
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  params:
+    - name: model-name
+      value: opt-125m-sim
+    - name: model-namespace
+      value: ai-staging
+    # staging 規格：先與沙箱相同，等有真模型/真負載再調（見 docs/design/phase2-staging.md §9 TODO）
+    - name: replicas
+      value: "1"
+    - name: cpu-request
+      value: "100m"
+    - name: cpu-limit
+      value: "500m"
+    - name: memory-request
+      value: "256Mi"
+    - name: memory-limit
+      value: "512Mi"
+    # 評測由 EvalHub 發起，同樣驗不了 service-ca 憑證 → 沿用明文橋；
+    # Phase 2 引入受信憑證後改成 cluster（見 phase2-staging-pipeline.yaml 的說明）
+    - name: url-preference
+      value: "bridge"
+    - name: create-maasmodelref
+      value: "false"
+    # 切片 B：授權對象。空 = 不授權任何人（grants-created=0），不是「授權給所有人」
+    #   例：alice,group:ml-reviewers  （group: 前綴 = Group，其餘視為 User）
+    - name: access-subjects
+      value: "alice,group:ml-reviewers"
+    # 最小控制面角色（只讀模型/Service/Pod 狀態）；換成 view 會給整個命名空間的讀取面
+    - name: access-role
+      value: "modelops-model-viewer"
+    # ── 切片 C：基準測試（非阻斷，只記錄）────────────────────────
+    - name: run-benchmark
+      value: "true"
+    - name: evalhub-url
+      value: "https://evalhub-evalhub.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: evalhub-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    - name: bench-benchmark-id
+      value: "auto"
+    - name: bench-max-seconds
+      value: "30"
+    - name: bench-max-requests
+      value: "10"
+    # ⚠️ 首次跑要留給 adapter 鏡像冷拉：community-guidellm 約 7.4 GB，
+    #    2026-11-19 實測拉了 3m59s，加上實際壓測 10 分鐘不夠（會 state=timeout）。
+    - name: bench-timeout-minutes
+      value: "20"
+    - name: benchmark-required
+      value: "false"
+    # ── 切片 D：寫回 Model Registry ──────────────────────────────
+    # Registry 只能經 Route 訪問（NetworkPolicy 只放行 router），且需要 Bearer token
+    - name: registry-url
+      value: "https://user-registry-rest.apps.cluster-xcjsv.dyn.redhatworkshops.io"
+    - name: registry-token-secret
+      value: "modelops-pipelines/evalhub-token"
+    # Route 已驗證可達（anon=401 / auth=200）→ 可以要求「寫不進去就失敗」
+    - name: registry-required
+      value: "true"
+    # 填 Phase 1 批准的 run 名（例：phase1-full-run-qz26x），Registry 條目就能一路追回
+    # 掃描報告 / 紅隊證據 / 審批記錄；留空則只記 staging 這一段。
+    # Phase 1 的 run id：verify-handoff 會去 S3 取它的 handoff.json 逐項校驗
+    - name: phase1-run-id
+      value: "phase1-full-run-doesnotexist"
+    # 有 handoff 時這兩個只是 fallback（校驗失敗不會退用它們，直接擋）
+    - name: gate-result
+      value: "passed"
+    - name: approval-decision
+      value: "approved"
+    # 正式環境建議 true：沒有交接檔或校驗不過就不准進 staging
+    - name: handoff-required
+      value: "true"
+    # true = 審批人不能是 auto-approve（測試捷徑的 decision 也是 approved）。
+    # 你目前 Phase 1 用 auto-approve 測試，所以先留 false；正式環境請改 true。
+    - name: require-human-approver
+      value: "false"
+    # MaaS 發佈**不在本 run**：本 run 只負責「部署 + 登記」。
+    # 部署與登記完成後，另跑獨立流水線：
+    #   oc create -f pipeline/80-phase3-maas/pipelinerun.yaml
+    # Registry 的 version 名稱。空 = 用 PipelineRun 名（每條 run 一筆，可追溯）。
+    # 想用語意化版本就填，例如 "v1"、"2026.11-rc1"；同值重跑＝更新那一筆，不會新增。
+    - name: model-version
+      value: "v1"
+    # staging 保留模型（不自動拆）
+    - name: run-teardown
+      value: "false"
+  workspaces:
+    - name: artifacts
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi

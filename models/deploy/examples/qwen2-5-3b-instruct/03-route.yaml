@@ -1,0 +1,48 @@
+# 對外入口（可選）
+#
+# 為什麼要多建一個 Service（實測踩到）：
+#   KServe 給 InferenceService 建的 `qwen25-3b-predictor` 是 **headless**（ClusterIP: None），
+#   DNS 直接解析到 Pod IP，而 Pod 只聽 8080 → 走 Service 的 `:80` 會 `connection refused`。
+#   所以這裡自己建一個帶 port 轉發的 ClusterIP Service（80 → 8080），Route 指向它。
+#   好處：不管叢集是 Serverless 還是 RawDeployment 都成立，也不用改 KServe 的產物。
+#
+# ⚠️ 這個 Service/Route **沒有鑑權**。正式環境請改用：
+#    - InferenceService 開 token 驗證（`security.opendatahub.io/enable-auth: "true"`），或
+#    - 前面掛 Gateway + AuthPolicy（與 MaaS 那套一致）
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen25-3b
+  namespace: ai501
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: model-serving
+spec:
+  # 直接選中 KServe 建立的 Pod（label 由 KServe 固定打上）
+  selector:
+    app: isvc.qwen25-3b-predictor
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: qwen25-3b
+  namespace: ai501
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    governance.modelops/role: model-serving
+spec:
+  to:
+    kind: Service
+    name: qwen25-3b
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None

@@ -1,0 +1,44 @@
+# 模式 3：外部模型註冊（OpenAI 相容端點，MaaS 只做代理與治理）
+#
+# 前置（缺一不可）：
+#   1. 上游端點可達，且已取得**上游 provider token**（由該服務擁有者核發，MaaS 不會簽發）
+#   2. Secret 必須先存在，否則 ExternalProvider 會卡在 secret not found：
+#
+#        oc create secret generic llama32-api-key \
+#          --from-literal=api-key="$PROVIDER_TOKEN" \
+#          -n external-models
+#
+#      驗證 token 是否有效：
+#        curl -sk -H "Authorization: Bearer $PROVIDER_TOKEN" \
+#          https://llama-32-fp8-ai501.apps.ocp.7gtzr.sandbox3759.opentlc.com/v1/models
+#        （200 + JSON = 可用；401 = token 錯或缺）
+#
+# 注意：endpoint 只放 host，不可含 https:// 或路徑。
+# 配額與授權不在本檔（屬平台治理）：見 models/policies/llama32-fp8.yaml
+#
+# 對應渲染結果（name=llama32-fp8）：
+#   ExternalProvider     external-models/llama32-fp8-provider
+#   ExternalModel        external-models/llama32-fp8
+#   MaaSModelRef         external-models/llama32-fp8
+#   MaaSAuthPolicy       models-as-a-service/llama32-fp8-access
+#   MaaSSubscription     models-as-a-service/llama32-fp8-<tier>
+
+model:
+  name: llama32-fp8
+  displayName: "Llama 3.2 FP8"
+  description: "Llama 3.2 FP8 served on GPU cluster via vLLM (external)"
+  owner: team-ai
+  mode: external
+
+  external:
+    provider: openai
+    endpoint: llama-32-fp8-ai501.apps.ocp.7gtzr.sandbox3759.opentlc.com
+    apiFormat: openai-chat
+    path: /v1/chat/completions
+    targetModel: llama32-fp8
+    auth:
+      type: apikey
+      secretName: llama32-api-key
+
+  exposure:
+    namespace: external-models

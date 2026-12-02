@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 03：GatewayClass（Gateway 本體由腳本渲染後套用）
+#
+# ⚠️ gateway-resources.yaml 已移出本目錄 → ../03-gateway-resources/
+#    原因：Gateway 的 spec.infrastructure.parametersRef 只在建立／重新協調時套用，
+#          對應的 ConfigMap 必須「先存在」，否則 istio-proxy 停在預設 1Gi，
+#          Kuadrant wasm-shim 載入失敗（fail closed）→ 所有請求 503 wasm_fail_stream。
+#          同一個 kustomization 內無法保證 ConfigMap 先於 Gateway 建立，故拆成獨立階段。
+#
+# 注意：gateway.yaml.tmpl / route.yaml.tmpl 不在此列出。
+#   Gateway 的 hostname / certificateRefs 需以實際叢集資訊（CLUSTER_DOMAIN、CERT_NAME）渲染；
+#   Route 的 host 需要 MAAS_HOSTNAME。兩者由 install_gateway.sh 渲染後 `oc apply -f` 單獨套用，
+#   以確保「GatewayClass 就緒 → ConfigMap 就緒 → Gateway Programmed → 再建 Route」的順序。
+resources:
+  - gatewayclass.yaml

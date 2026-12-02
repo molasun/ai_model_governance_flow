@@ -1,0 +1,56 @@
+# M3 觸發範例 —— 人工門禁（Pipeline 會停在 wait-approval，等你批准）
+#
+# ⚠️ 用 oc create（generateName），不可用 oc apply。
+#
+# 觸發後 Pipeline 會停在 wait-approval，然後在另一個終端執行
+# （plan-id 必填 = 本 PipelineRun 名，用日誌裡的「審批單號」或 oc get pipelinerun 取得）：
+#   批准：
+#   oc create configmap approval-gate -n modelops-pipelines \
+#     --from-literal=plan-id=<pipelinerun-name> \
+#     --from-literal=decision=approved --from-literal=approver="$(oc whoami)" \
+#     --from-literal=comment="LGTM" --dry-run=client -o yaml | oc apply -f -
+#   拒絕：同上但 decision=rejected，並寫 comment 說明原因
+#
+# 想看「逾時會擋」：把 approval-timeout-seconds 改成 "60"，什麼都不做 → 60s 後 Task 失敗。
+# 想快速自測整條鏈路：把 auto-approve 改成 "true"（僅限自測）。
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: phase2-approval-run-
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  pipelineRef:
+    name: phase2-approval-gate
+  taskRunTemplate:
+    serviceAccountName: pipeline-runner
+  workspaces:
+    - name: model-src
+      configMap:
+        name: model-definition
+    # 註：emptyDir 是「每個 TaskRun 各自一個」，本 Pipeline 沒有跨 Task 讀檔的需求所以夠用。
+    # 若之後要在 finally 上傳 approval-record（見 ../40-phase1-full/），必須改成
+    # volumeClaimTemplate 或共用 PVC，否則上傳 Task 只看得到空目錄。
+    - name: artifacts
+      emptyDir: {}
+  params:
+    - name: config-file
+      value: model.yaml
+    - name: approval-name
+      value: approval-gate
+    - name: approval-namespace
+      value: modelops-pipelines
+    - name: approval-timeout-seconds
+      value: "300"
+    # 審批後端：留空 = ConfigMap 模式；填 URL = 外部審批 API 模式（見 README 情景 D）
+    #   例：http://mock-approval-api.modelops-pipelines.svc.cluster.local:8080
+    - name: approval-api-url
+      value: ""
+    # 選用：需要 Bearer token 時填 namespace/secret-name（Secret 需有 key=token）
+    - name: approval-api-token-secret
+      value: ""
+    - name: auto-approve
+      value: "false"
+    - name: run-teardown
+      value: "true"

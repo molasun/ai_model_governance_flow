@@ -1,0 +1,13 @@
+# Model Registry 的執行命名空間
+#
+# 必須與 DataScienceCluster 的 spec.components.modelregistry.registriesNamespace 一致
+# （本專案為 rhoai-model-registries）。通常由 RHOAI operator 建立；此處先套用是為了
+# 在 operator 尚未建立時也能保證順序，並帶上管理標籤供 cleanup 判定。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rhoai-model-registries
+  labels:
+    app.kubernetes.io/part-of: ai-model-governance-flow
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+    opendatahub.io/dashboard: "true"

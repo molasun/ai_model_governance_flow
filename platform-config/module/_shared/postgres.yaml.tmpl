@@ -1,0 +1,141 @@
+# 共用 PostgreSQL 模板（供 optional 模組使用）
+#
+# 本檔只作為模板，不會被直接 apply；由 install_<module>.sh 以 render_key 渲染後套用。
+# 佔位符：${PG_NS} ${PG_APP} ${PG_DB} ${PG_USER} ${PG_PASSWORD} ${PG_SIZE} ${PG_SC} ${PG_IMAGE} ${MANAGED_VAL}
+#
+# 統一部署方式的理由（沿用 MaaS 那套，全專案一致）：
+#   - RHEL9 postgresql-16 映像（digest 固定），不用 bitnami chart → 不必引入 helm
+#   - strategy: Recreate：RWO 卷不支援 rolling update，否則新 Pod 等舊 Pod 放卷 → 永久卡住
+#   - PGDATA 指到 PVC 的 subPath（userdata），避免 lost+found 導致 initdb 失敗
+#   - Namepace 不在此檔（各模組的 namespace.yaml 負責，因為 evalhub 需要額外 label）
+#
+# ⚠️ 每個模組必須是「獨立實例」（獨立 Namespace + PVC + Secret），不得共用同一個 PG：
+#    模型註冊與評測的資料庫生命週期不同，共用會讓 cleanup 無法分模組回收。
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${PG_APP}-creds
+  namespace: ${PG_NS}
+  labels:
+    app.kubernetes.io/name: ${PG_APP}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+type: Opaque
+stringData:
+  POSTGRES_DB: "${PG_DB}"
+  POSTGRES_USER: "${PG_USER}"
+  POSTGRES_PASSWORD: "${PG_PASSWORD}"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${PG_APP}-metadata
+  namespace: ${PG_NS}
+  labels:
+    app.kubernetes.io/name: ${PG_APP}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ${PG_SC}
+  resources:
+    requests:
+      storage: ${PG_SIZE}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${PG_APP}
+  namespace: ${PG_NS}
+  labels:
+    app.kubernetes.io/name: ${PG_APP}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+spec:
+  replicas: 1
+  # RWO 卷 + Recreate：避免滾動更新時新舊 Pod 搶同一顆卷而卡死
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ${PG_APP}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ${PG_APP}
+        app.kubernetes.io/component: database
+    spec:
+      containers:
+        - name: postgres
+          image: ${PG_IMAGE}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRESQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ${PG_APP}-creds
+                  key: POSTGRES_USER
+            - name: POSTGRESQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${PG_APP}-creds
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRESQL_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: ${PG_APP}-creds
+                  key: POSTGRES_DB
+            - name: PGDATA
+              value: /var/lib/pgsql/data/userdata
+          readinessProbe:
+            exec:
+              command:
+                - /usr/libexec/check-container
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U "$POSTGRESQL_USER" -d "$POSTGRESQL_DATABASE"
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/pgsql/data
+              subPath: userdata
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ${PG_APP}-metadata
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${PG_APP}
+  namespace: ${PG_NS}
+  labels:
+    app.kubernetes.io/name: ${PG_APP}
+    app.kubernetes.io/component: database
+    app.kubernetes.io/managed-by: ${MANAGED_VAL}
+spec:
+  selector:
+    app.kubernetes.io/name: ${PG_APP}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432

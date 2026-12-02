@@ -1,0 +1,28 @@
+# 目標平台：OpenShift Container Platform 4.22 + Red Hat OpenShift AI 3.5
+# Namespace: redhat-ai-gateway-infra —— MaaS API 的「基礎設施命名空間」
+#
+# 注意：
+#   - PostgreSQL 部署在 redhat-ods-applications；MaaS API 位於本 ns（兩者不同 ns）
+#   - label maas.opendatahub.io/gateway-access: "true" 是必須的：
+#     Gateway maas-default-gateway 的 allowedRoutes 使用該 label selector，
+#     沒有它，本 ns 的 HTTPRoute 無法掛上 Gateway
+#
+# 歸屬治理（與 cleanup.sh 的關係）：
+#   本 ns 由本流程建立 → 帶 managed-by label，cleanup 可安全刪除。
+#   ⚠️ 若 ns 已由 RHOAI aigateway 元件建立（managed-by=ai-gateway-operator，
+#      帶 opendatahub.io/generated-namespace=true），install_maas.sh 會直接沿用、
+#      不套用本檔、不改 managed-by（該 ns 由 operator 維護，cleanup 會保留）。
+#   ⚠️ 刪除順序很重要：DSC aigateway.modelsAsAService=Managed 會讓 operator 持續維護
+#      本 ns 與其中的 maas-api；cleanup 會「先把該開關還原為 Removed、等元件回收，
+#      才刪本 ns」，否則 operator 會立刻重建（見 cleanup.sh cleanup_maas）。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redhat-ai-gateway-infra
+  labels:
+    maas.opendatahub.io/gateway-access: "true"
+    opendatahub.io/generated-namespace: "true"
+    # 管理標記：cleanup.sh 依此辨識「本專案建立的資源」（缺此標記會被保護跳過不刪）
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+  annotations:
+    maas.opendatahub.io/gateway-selector-labels: '{"maas.opendatahub.io/gateway-access":["maas-default-gateway"]}'

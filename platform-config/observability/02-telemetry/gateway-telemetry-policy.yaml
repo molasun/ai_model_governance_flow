@@ -1,0 +1,32 @@
+# 【參考用，不要 apply】由 maas-controller（RHOAI）自動建立
+#
+# 觸發條件：MaasTenantConfig（3.5）或 Tenant（3.4）的 spec.telemetry.enabled=true
+# 作用：為 Gateway 的 Prometheus 指標加上 model / subscription / organization_id / cost_center 標籤，
+#       讓用量可以依模型與訂閱聚合（usage metrics）。
+#
+# 本檔只為「知道 operator 會建出什麼」而保留；手動 apply 會與 operator 的 reconcile 互搶，
+# 也可能在 operator 尚未建立時就產生一份沒有 owner 的孤兒資源。
+#
+# 啟用方式見同目錄 README.md 或根目錄 README 的 observability 章節。
+apiVersion: extensions.kuadrant.io/v1alpha1
+kind: TelemetryPolicy
+metadata:
+  name: maas-telemetry
+  namespace: openshift-ingress
+  labels:
+    app.kubernetes.io/part-of: maas-observability
+spec:
+  metrics:
+    default:
+      labels:
+        model: responseBodyJSON("/model")
+        user: auth.identity.userid
+        # 用量歸屬/計費的關鍵：訂閱 ID
+        subscription: auth.identity.selected_subscription
+        # RHOAI 3.4.4 之前（RHOAIENG-79318）必須省略這兩個，否則 policy 會被拒絕
+        # organization_id: auth.identity.subscription_info.organizationId
+        # cost_center: auth.identity.subscription_info.costCenter
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: maas-default-gateway

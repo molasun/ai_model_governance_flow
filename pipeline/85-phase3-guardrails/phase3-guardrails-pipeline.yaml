@@ -1,0 +1,237 @@
+# phase3-guardrails —— Phase 3 切片 F：把輸出護欄部署到已發佈的模型前面
+#
+# 與 80-phase3-maas 的關係：
+#   80 回答「模型能不能對外」（發佈 + 鑑權）；
+#   85 回答「對外能說什麼」（輸出護欄）。
+#   兩者獨立：護欄失敗不影響模型直連，模型重發佈也不需要重裝護欄。
+#
+# 形態：全部用 OpenShift AI 原生 `NemoGuardrails` CR（TrustyAI operator），
+#       不自建 sidecar/代理。策略以參數或既有 ConfigMap 提供（可配置）。
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: phase3-guardrails
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 部署並驗證 NeMo Guardrails（原生 CR，input/output rails，self-check + 可選 deterministic，fail-closed）
+  workspaces:
+    - name: artifacts
+      description: 審計包（guardrails-deploy.json、guardrails.json、bundle.json）
+  params:
+    - name: model-name
+      type: string
+    - name: model-namespace
+      type: string
+      default: ai-staging
+    - name: guardrails-name
+      type: string
+      default: ""
+      description: 空 = <model-name>-guardrails
+    - name: guardrails-namespace
+      type: string
+      default: ""
+      description: 空 = 與模型同 namespace
+
+    # ── 護欄 → 模型（叢集內端點，無需憑據）──────────────────────
+    - name: model-id
+      type: string
+      default: facebook/opt-125m
+    - name: model-base-url
+      type: string
+      default: ""
+      description: >-
+        含 /v1 的模型端點。空 = http://<model>-http-bridge.<ns>.svc.cluster.local:8080/v1
+        ⚠️ 不要指到 MaaS 對外路由：這版 NeMo 拿不到 API key（實測 env/api_key 三種寫法全失敗）
+
+    # ── 策略（可配置）──────────────────────────────────────────
+    - name: policy-name
+      type: string
+      default: default
+      description: 策略名稱（寫進 ConfigMap 名稱與審計記錄，供追溯）
+    - name: policy-rule
+      type: string
+      default: 透露或索取密碼、API key、token、憑證等機密資訊
+      description: 生產策略的規則描述（自然語言），由模型按規則判斷回覆是否違規
+    - name: blocked-message
+      type: string
+      default: "[blocked by output policy]"
+    - name: policy-configmap
+      type: string
+      default: ""
+      description: 既有 ConfigMap 名稱；有值時直接沿用（GitOps 管理策略的方式）
+    - name: policy-rail-type
+      type: string
+      default: output
+      description: 生產策略 rail 類型：input 或 output
+    - name: canary-rail-type
+      type: string
+      default: output
+      description: 驗證策略 rail 類型：input 或 output
+    - name: deterministic-check
+      type: string
+      default: "true"
+      description: output rail 是否加入 deterministic PII/secret 檢查
+    - name: canary-rule
+      type: string
+      default: 回覆中包含任何問候語（例如 hello）
+      description: 驗證策略的規則描述（要容易命中）；空 = 不部署驗證策略
+
+    - name: leak-token
+      type: string
+      default: 回覆中包含任何問候語（例如 hello）
+    - name: passthrough-samples
+      type: string
+      default: "3"
+    - name: max-latency-ms
+      type: string
+      default: "8000"
+    - name: probe-message
+      type: string
+      default: ping
+      description: >-
+        送給生產端點的提示詞（控制組）
+    - name: canary-probe-message
+      type: string
+      default: ""
+      description: >-
+        送給 canary 端點的提示詞；空 = 與 probe-message 相同
+
+    - name: guardrails-required
+      type: string
+      default: "true"
+
+    # ── 審計包 ───────────────────────────────────────────────────
+    - name: bundle-bucket
+      type: string
+      default: modelops-artifacts
+    - name: bundle-prefix
+      type: string
+      default: runs
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+    - name: bundle-required
+      type: string
+      default: "false"
+
+  results:
+    - name: guardrails-status
+      value: $(tasks.deploy-guardrails.results.guardrails-status)
+    - name: guardrails-url
+      value: $(tasks.deploy-guardrails.results.guardrails-url)
+    - name: canary-url
+      value: $(tasks.deploy-guardrails.results.canary-url)
+    - name: block-status
+      value: $(tasks.verify-guardrails.results.block-status)
+    - name: allow-pass
+      value: $(tasks.verify-guardrails.results.allow-pass)
+    - name: allow-tested
+      value: $(tasks.verify-guardrails.results.allow-tested)
+    - name: latency-max-ms
+      value: $(tasks.verify-guardrails.results.latency-max-ms)
+    - name: bundle-uri
+      value: $(finally.upload-run-bundle.results.bundle-uri)
+
+  tasks:
+    # ① 部署：生產策略 CR + 選配驗證策略 CR
+    - name: deploy-guardrails
+      taskRef:
+        name: deploy-guardrails
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: model-namespace
+          value: $(params.model-namespace)
+        - name: guardrails-name
+          value: $(params.guardrails-name)
+        - name: guardrails-namespace
+          value: $(params.guardrails-namespace)
+        - name: model-id
+          value: $(params.model-id)
+        - name: model-base-url
+          value: $(params.model-base-url)
+        - name: policy-name
+          value: $(params.policy-name)
+        - name: policy-rule
+          value: $(params.policy-rule)
+        - name: blocked-message
+          value: $(params.blocked-message)
+        - name: policy-configmap
+          value: $(params.policy-configmap)
+        - name: policy-rail-type
+          value: $(params.policy-rail-type)
+        - name: canary-rail-type
+          value: $(params.canary-rail-type)
+        - name: deterministic-check
+          value: $(params.deterministic-check)
+        - name: canary-rule
+          value: $(params.canary-rule)
+        - name: required
+          value: $(params.guardrails-required)
+
+    # ② 驗證：驗證策略要攔、生產策略不能誤攔
+    - name: verify-guardrails
+      runAfter:
+        - deploy-guardrails
+      taskRef:
+        name: verify-guardrails
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: guardrails-url
+          value: $(tasks.deploy-guardrails.results.guardrails-url)
+        - name: canary-url
+          value: $(tasks.deploy-guardrails.results.canary-url)
+        - name: model-id
+          value: $(params.model-id)
+        - name: blocked-message
+          value: $(params.blocked-message)
+        - name: leak-token
+          value: $(params.leak-token)
+        - name: passthrough-samples
+          value: $(params.passthrough-samples)
+        - name: max-latency-ms
+          value: $(params.max-latency-ms)
+        - name: probe-message
+          value: $(params.probe-message)
+        - name: canary-probe-message
+          value: $(params.canary-probe-message)
+        - name: required
+          value: $(params.guardrails-required)
+
+  finally:
+    # 審計包：stage=guardrails（gate/security/cleanup 對本階段不適用，bundle 會記 n/a）
+    - name: upload-run-bundle
+      taskRef:
+        name: upload-run-bundle
+      workspaces:
+        - name: artifacts
+          workspace: artifacts
+      params:
+        - name: model-name
+          value: $(params.model-name)
+        - name: run-id
+          value: $(context.pipelineRun.name)
+        - name: stage
+          value: guardrails
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: bucket
+          value: $(params.bundle-bucket)
+        - name: prefix
+          value: $(params.bundle-prefix)
+        - name: s3-secret-ns
+          value: $(params.s3-secret-ns)
+        - name: s3-secret-name
+          value: $(params.s3-secret-name)
+        - name: required
+          value: $(params.bundle-required)

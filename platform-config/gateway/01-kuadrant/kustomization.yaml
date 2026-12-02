@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 01：Kuadrant 基礎（Namespace + Kuadrant CR）
+# 前置：rhcl-operator 已安裝且 CSV phase=Succeeded
+#      **且** operator 資源已調整（./scripts/patch-rhcl-operator.sh）
+#
+# ⚠️ 為什麼資源要先調：RHCL 1.4.3 的 operator 預設 `cpu limit=200m` 且 `request=limit`，
+#    在 30+ watcher 的負載下 `/readyz` 會超時 → liveness 殺掉容器（exit 137）→
+#    reconcile 跑不完 → AuthPolicy 的 observedGeneration 永遠落後 → 網關 WASM 用舊配置 →
+#    模型路由在鑑權階段 `wasm_fail_stream`（對外 503）。2026-11-23 實測：調到 1 核後
+#    gen/observed 立刻追平，匿名呼叫由 503 變 401。
+#    `Kuadrant` CR 本身沒有 operator 資源欄位，所以這件事不能寫在本目錄的 YAML 裡。
+resources:
+  - namespace.yaml
+  - kuadrant.yaml

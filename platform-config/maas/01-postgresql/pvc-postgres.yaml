@@ -1,0 +1,23 @@
+# 目標平台：OpenShift Container Platform 4.22 + Red Hat OpenShift AI 3.5
+# PostgreSQL 資料卷
+#
+# 注意：
+#   - 未指定 storageClassName → 使用叢集預設 StorageClass
+#     （若需指定，例如 OCS：storageClassName: ocs-external-storagecluster-ceph-rbd）
+#   - accessModes 為 ReadWriteOnce，故 Deployment 必須使用 strategy: Recreate
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: redhat-ods-applications
+  labels:
+    app: postgres
+    # 管理標記：cleanup.sh 依此辨識「本專案建立的資源」（缺此標記會被保護跳過不刪）
+    # ⚠️ 刪除此 PVC 會連帶刪除所有 MaaS API Key / 資料，且不可回復
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi

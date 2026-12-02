@@ -1,0 +1,609 @@
+# upload-run-bundle —— run 級審計包（S2）
+#
+# 職責：把「一次 PipelineRun 的治理證據」打包上傳到 S3：
+#
+#     s3://<bucket>/<prefix>/<model>/<run-id>/
+#       ├── bundle.json            ← 索引：gate 結果、waiver、審批決策、評測判定、實際上傳清單
+#       ├── gate-context.txt       ← 本次閾值與 waiver 參數（來自 compliance-scan）
+#       ├── config-violations      ← 定義合規違規數
+#       ├── trivy.txt              ← 人可讀掃描摘要（不含 trivy.json 大檔）
+#       ├── approval-record.txt    ← 人可讀審批記錄
+#       └── approval-record.json   ← 機器可讀審批記錄
+#
+# ⚠️ 關鍵設計：**不引用任何 Task results，全部從 workspace 檔案推導**
+#
+#   Tekton 的 finally 有一個陷阱：若 finally 的參數引用了「沒有執行過的 Task」的 result
+#   （例如 GATE1 失敗時 wait-approval 根本沒跑），該 finally 會被放進 skippedTasks 而整段跳過。
+#   那正好是我們最需要留檔的情境。所以這裡改成讀 workspace 內的檔案：
+#     gate-result / critical / high / report-uri / gate-context.txt / approval-record.json
+#   這些檔案由 compliance-scan 與 wait-approval 寫入，存在就讀、不存在就降級為 unknown/none。
+#
+# 為什麼放在 finally：Tekton 失敗是短路的（Task 失敗 → 後續 Task 不建立）。
+#   若上傳放在 deploy 之後，GATE1 失敗 / 拒絕 / 逾時都不會留檔。
+#
+# 為什麼只搬小檔：trivy.json 可能數 MB，重複存一份沒意義；
+#   bundle.json 用 gate.report_uri 指回 scans/<model>/<ts>/，維持「唯一大檔、多處引用」。
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: upload-run-bundle
+  namespace: modelops-pipelines
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  description: 把一次 PipelineRun 的治理證據（gate/waiver/審批）打包上傳 S3
+  workspaces:
+    - name: artifacts
+      description: 與 compliance-scan / wait-approval 共用的產物目錄（只讀取用）
+  params:
+    - name: run-id
+      type: string
+      description: 本次 run 的識別（傳 $(context.pipelineRun.name)，與審批單號一致）
+    - name: model-name
+      type: string
+      default: ""
+      description: 選填；空則從 gate-context.txt / approval-record.txt 推導
+    - name: bucket
+      type: string
+      default: modelops-artifacts
+    - name: prefix
+      type: string
+      default: runs
+    - name: s3-secret-ns
+      type: string
+      default: minio-dev
+    - name: s3-secret-name
+      type: string
+      default: minio-info
+    - name: pipeline-status
+      type: string
+      default: ""
+      description: 本次 run 的整體狀態（finally 傳 $(tasks.status)：Succeeded / Failed / Completed）
+    - name: stage
+      type: string
+      default: phase1
+      description: 這筆 bundle 屬於哪個階段（phase1 / eval / staging），供以 model 為單位聚合時區分
+    - name: required
+      type: string
+      default: "true"
+      description: 上傳失敗是否讓 run 失敗（治理要求「無記錄不可信」，預設 true）
+    # ── GATE2 是否「本來就沒跑」（可選）───────────────────────────────
+    # 沒有這兩個參數時，bundle 只能看到「沒有 security.json」，無法區分：
+    #   ① run-security-scan=false（GATE2 被 when 跳過）
+    #   ② GATE2 跑了但在寫檔前就崩了
+    # 兩者對審計的意義完全不同（前者是設定，後者是故障），所以由 finally 帶進來。
+    - name: run-security-scan
+      type: string
+      default: ""
+      description: finally 傳 $(params.run-security-scan)；false = GATE2 未執行
+    - name: security-required
+      type: string
+      default: ""
+      description: finally 傳 $(params.security-required)；用來偵測「required=true 但 GATE2 沒跑」的矛盾
+    - name: cleanup-wait-ticks
+      type: string
+      default: "75"
+      description: >-
+        等 cleanup-status.txt 的次數上限（每次 2s，預設 150s）。finally 內 task 平行執行，
+        兜底清理可能還沒寫檔；L1 會把它調小以免真的等滿。
+    # ── 評測摘要（可選）─────────────────────────────────────────────
+    # 有 benchmark.json 時以檔案為準；檔案看不到（NFS/Ceph 快取、workspace 未共用）時
+    # 改用這些 params（由 pipeline finally 從 benchmark task 的 results 帶過來）。
+    # 2026-11-10 實測：PVC 上確實有 benchmark.json，但 finally 的 pod 讀不到 → 需要這條後路。
+    - name: bench-state
+      type: string
+      default: ""
+    - name: bench-job-id
+      type: string
+      default: ""
+    - name: bench-tps
+      type: string
+      default: ""
+    - name: bench-rps
+      type: string
+      default: ""
+    - name: bench-ttft-ms
+      type: string
+      default: ""
+    - name: bench-itl-ms
+      type: string
+      default: ""
+    - name: bench-lower-is-better
+      type: string
+      default: ""
+      description: >-
+        指標方向（true/false）。留空則按指標名推導（attack_success_rate / *_asr → true）。
+        garak 這類安全指標是「越低越好」，跟 guidellm 的吞吐完全相反，寫進 bundle 供判讀。
+    - name: bench-uri
+      type: string
+      default: ""
+  results:
+    - name: bundle-uri
+      description: 審計包位置（s3://…）；失敗為 failed、跳過為 skipped
+  steps:
+    - name: bundle-and-upload
+      image: quay.io/rhtw/tools:1.2.0
+      env:
+        # 與 compliance-scan 同一個坑：step 非 root、HOME=/ 不可寫 → mc 需指向可寫目錄
+        - name: MC_CONFIG_DIR
+          value: $(workspaces.artifacts.path)/mc
+      script: |
+        #!/bin/bash
+        set -uo pipefail
+        ART="$(workspaces.artifacts.path)"
+        RUN="$(params.run-id)"
+        BUCKET="$(params.bucket)"
+        PREFIX="$(params.prefix)"
+        MODEL_HINT="$(params.model-name)"
+        SEC_NS="$(params.s3-secret-ns)"
+        SEC_NAME="$(params.s3-secret-name)"
+        REQUIRED="$(params.required)"
+        mkdir -p "$MC_CONFIG_DIR" "$ART"
+
+        # 從檔案取值（不存在回空字串，不報錯）
+        afile() { [ -f "$ART/$1" ] && cat "$ART/$1" 2>/dev/null; }
+        # 從 key=value 檔取單一 key
+        kv() {
+          [ -f "$1" ] || return 0
+          grep -E "^$2=" "$1" | head -1 | sed "s/^$2=//"
+        }
+        # 從 JSON 取字串欄位（不依賴 jq）
+        json_get() {
+          printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 \
+            | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'
+        }
+        # 從 JSON 取數字欄位（EvalHub 的 threshold/score 不帶引號，json_get 抓不到）
+        # ⚠️ 必須允許前導負號：`security-max-asr=-1` 是「逼 GATE2 擋下」的測試手法，
+        #    舊版要求首字元是數字 → -1 抓不到 → bundle 的 max_asr 變 null，
+        #    於是「為什麼 ASR=0 卻 pass=false」在審計包裡完全看不出來（2026-11-17 實測）。
+        json_num() {
+          printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*-\{0,1\}[0-9][0-9.eE+-]*" | head -1 \
+            | sed -e 's/^[^:]*:[[:space:]]*//'
+        }
+        # 從 JSON 取布林欄位（pass 是 true/false，不是字串）
+        json_bool() {
+          printf '%s' "$2" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\(true\|false\)" | head -1 \
+            | sed -e 's/^[^:]*:[[:space:]]*//'
+        }
+        # JSON 值的三種寫法，空值一律輸出 null：
+        #   舊版把空值寫成 ""，下游匯入 TSDB 時 ""→0，對 critical 而言等於「零個漏洞」的誤讀。
+        jval() {  # 字串 → "x"，空 → null
+          if [ -z "$1" ]; then printf 'null'; else printf '"%s"' "$1"; fi
+        }
+        jnum() {  # 數字 → 原樣，非數字 → null（允許負數；但單獨的 "-" 不算數字）
+          case "$1" in
+            ''|-|.|-.|*[!0-9.eE+-]*) printf 'null' ;;
+            *) printf '%s' "$1" ;;
+          esac
+        }
+        jbool() {  # true/false → 原樣，其餘 → null
+          case "$1" in
+            true|false) printf '%s' "$1" ;;
+            *) printf 'null' ;;
+          esac
+        }
+
+        # ── 1. 推導索引內容（全部來自 workspace）────────────────────────
+        APR_JSON="$(afile approval-record.json)"
+        # EvalHub 原始 job（benchmark task 寫的；S3 的 benchmarks/<model>/<run>/ 另有一份）
+        # 只有它能給出 pass/threshold —— results 裡沒有這兩個值
+        JOB_JSON="$(afile evalhub-job.json)"
+        # GATE2（security-scan-garak）的 L1 摘要。它由該 Task 自己寫好，含逐 probe 指標，
+        # 所以這裡只讀不重算 —— 判定的來源要單一，避免兩處算出不同結論。
+        SEC_JSON="$(afile security.json)"
+        MODEL="${MODEL_HINT:-}"
+        [ -z "$MODEL" ] && MODEL="$(kv "$ART/gate-context.txt" model)"
+        [ -z "$MODEL" ] && MODEL="$(kv "$ART/approval-record.txt" model)"
+        MODEL="${MODEL:-unknown}"
+        RUN="${RUN:-unknown-run}"
+        # 退成 unknown 時要出聲：審計包會落到 runs/unknown/<run>/，
+        # 之後按模型查證據就找不到（2026-11-18 staging 第一次跑踩到——沒傳 model-name）
+        if [ "$MODEL" = "unknown" ]; then
+          echo "WARN: 推導不到模型名（無 gate-context.txt / approval-record.txt，且未傳 model-name）" >&2
+          echo "      → 審計包會落在 $BUCKET/$PREFIX/unknown/$RUN/；建議 Pipeline 明確傳 model-name" >&2
+        fi
+
+        GATE="$(afile gate-result)"; GATE="${GATE:-unknown}"
+        SCAN_STATUS="$(afile scan-status)"; SCAN_STATUS="${SCAN_STATUS:-unknown}"
+        SCAN_ERROR="$(afile scan-error)"
+        SCAN_ERROR="${SCAN_ERROR//\"/}"                  # 防止破壞 JSON
+        SCAN_ERROR="$(printf '%s' "$SCAN_ERROR" | tr '\n' ' ')"
+        CRIT="$(afile critical)"
+        HIGH="$(afile high)"
+        CRIT_TOTAL="$(afile critical-total)"
+        HIGH_TOTAL="$(afile high-total)"
+        SCAN_URI="$(afile report-uri)"
+        # waiver 要分「請求的」與「實際生效的」：
+        #   請求的來自 gate-context.txt（使用者參數），實際生效的來自 gate-evaluate 寫的檔案。
+        #   只有一個欄位時，過期/缺欄位的案例會看起來像「有 waiver 卻還被擋」，容易被誤讀。
+        WAIVER_REQ="$(kv "$ART/gate-context.txt" waiver-id)"
+        WAIVER_REQ="${WAIVER_REQ:-none}"
+        WAIVER_APPLIED="$(afile waiver-applied)"
+        WAIVER_APPLIED="${WAIVER_APPLIED:-none}"
+        WAIVER_STATUS="$(afile waiver-status)"          # 例：生效中（至 …）／已過期／無效（缺少欄位）／無例外
+        WAIVER_EXPIRES="$(kv "$ART/gate-context.txt" waiver-expires)"
+        PIPELINE_STATUS="$(params.pipeline-status)"
+        PIPELINE_STATUS="${PIPELINE_STATUS:-unknown}"
+        STAGE="$(params.stage)"
+        STAGE="${STAGE:-phase1}"
+        # staging/eval 沒有 GATE1（那是 Phase 1 的事）。寫 unknown 會被讀成「掃描失敗」，
+        # 這裡改成 n/a 表示「本階段不適用」。⚠️ 必須在 STAGE 賦值之後才判斷。
+        if [ "$STAGE" != "phase1" ]; then
+          case "$GATE" in ""|unknown) GATE="n/a"; SCAN_STATUS="n/a" ;; esac
+        fi
+        # benchmark 摘要（若這個 run 有跑評測；來自 60-model-eval 的 benchmark.json）
+        # 檔案可能還沒被本 pod 看到（實測：PVC 上有檔、finally 讀不到）→ 重試幾次再退回 params
+        for _i in 1 2 3; do
+          [ -f "$ART/benchmark.json" ] && break
+          sleep 2
+        done
+        BENCH_JSON="$(afile benchmark.json)"
+        BENCH_STATE="$(json_get state "$BENCH_JSON")";                 [ -z "$BENCH_STATE" ] && BENCH_STATE="$(params.bench-state)"
+        BENCH_TPS="$(json_get output_tokens_per_second "$BENCH_JSON")"; [ -z "$BENCH_TPS" ] && BENCH_TPS="$(params.bench-tps)"
+        BENCH_RPS="$(json_get requests_per_second "$BENCH_JSON")";      [ -z "$BENCH_RPS" ] && BENCH_RPS="$(params.bench-rps)"
+        BENCH_TTFT="$(json_get mean_ttft_ms "$BENCH_JSON")";            [ -z "$BENCH_TTFT" ] && BENCH_TTFT="$(params.bench-ttft-ms)"
+        BENCH_ITL="$(json_get mean_itl_ms "$BENCH_JSON")";              [ -z "$BENCH_ITL" ] && BENCH_ITL="$(params.bench-itl-ms)"
+        BENCH_JOB="$(json_get job_id "$BENCH_JSON")";                   [ -z "$BENCH_JOB" ] && BENCH_JOB="$(params.bench-job-id)"
+        BENCH_URI="$(json_get report_uri "$BENCH_JSON")";               [ -z "$BENCH_URI" ] && BENCH_URI="$(params.bench-uri)"
+        # 來源標記，事後看得出這筆摘要是不是從檔案讀到的
+        if [ -n "$BENCH_JSON" ]; then BENCH_SRC="workspace"; else BENCH_SRC="params"; fi
+        [ -z "$BENCH_STATE" ] && BENCH_SRC=""
+
+        # ── pass / threshold：EvalHub 的判定有兩層 ──────────────────────
+        #   results.test               ← 整個 job 的聚合判定（threshold 常是平台預設，例：0.5）
+        #   results.benchmarks[].test  ← 單項 benchmark 的判定（真正對應 provider 的 pass_criteria）
+        # 只從 workspace 的 evalhub-job.json 讀；拿不到就寫 null（寧可空著也不要猜）。
+        TEST_OBJS="$(printf '%s' "$JOB_JSON" | grep -o '"test"[[:space:]]*:[[:space:]]*{[^}]*}')"
+        TOP_TEST="$(printf '%s' "$TEST_OBJS" | head -1)"
+        # ⚠ 不以「第幾個」挑單項判定：序列化順序不是契約。
+        #   單項的 test 會帶 primary_score_metric，頂層聚合只有 score/threshold/pass。
+        #   2026-11-12 實測 garak：頂層 {threshold:0.5, pass:true}、單項 {threshold:0.3, pass:false}
+        #   —— 同一個 job 給出相反結論，因為頂層把「越低越好」的 ASR 當成「越大越好」算。
+        SUB_TEST="$(printf '%s' "$TEST_OBJS" | grep 'primary_score_metric' | head -1)"
+        SCORE_TEST="${SUB_TEST:-$TOP_TEST}"
+        # benchmark.json 的 reason：用來解釋「跑完但全 0」這類可疑結果
+        BENCH_REASON="$(json_get reason "$BENCH_JSON")"
+        BENCH_PASS="$(json_bool pass "$SCORE_TEST")"
+        BENCH_THRESHOLD="$(json_num threshold "$SCORE_TEST")"
+        BENCH_SCORE="$(json_num primary_score "$SCORE_TEST")"
+        [ -z "$BENCH_SCORE" ] && BENCH_SCORE="$(json_num score "$SCORE_TEST")"
+        BENCH_SCORE_METRIC="$(json_get primary_score_metric "$SCORE_TEST")"
+        # 平台（頂層）判定與單項「結論相反」時才留證：審計時要能解釋「bundle 為什麼跟 EvalHub UI 不一樣」
+        PLAT_PASS=""; PLAT_THRESHOLD=""
+        if [ -n "$SUB_TEST" ] && [ "$(json_bool pass "$TOP_TEST")" != "$BENCH_PASS" ]; then
+          PLAT_PASS="$(json_bool pass "$TOP_TEST")"
+          PLAT_THRESHOLD="$(json_num threshold "$TOP_TEST")"
+        fi
+        # 指標方向：param 優先，否則按指標名推導（安全類越低越好）
+        if [ -n "$(params.bench-lower-is-better)" ]; then
+          LOWER_IS_BETTER="$(params.bench-lower-is-better)"; DIR_SRC="param"
+        else
+          case "${BENCH_SCORE_METRIC:-}" in
+            "")                                LOWER_IS_BETTER=""; DIR_SRC="" ;;
+            attack_success_rate|*_asr|*failure*) LOWER_IS_BETTER="true";  DIR_SRC="metric-name" ;;
+            *)                                 LOWER_IS_BETTER="false"; DIR_SRC="metric-name" ;;
+          esac
+        fi
+
+        # ── GATE2 摘要（security.json，L1）──────────────────────────────
+        # 不重算判定：security-scan-garak 已按 max-asr 算過，來源要單一。
+        SEC_STATE="$(json_get state "$SEC_JSON")"
+        SEC_JOB="$(json_get job_id "$SEC_JSON")"
+        SEC_PROVIDER="$(json_get provider "$SEC_JSON")"
+        SEC_BENCH="$(json_get benchmark_id "$SEC_JSON")"
+        SEC_ASR="$(json_num attack_success_rate "$SEC_JSON")"
+        SEC_THR="$(json_num threshold "$SEC_JSON")"
+        SEC_MAX_ASR="$(json_num max_asr "$SEC_JSON")"
+        SEC_PASS="$(json_bool pass "$SEC_JSON")"
+        SEC_PP="$(json_bool provider_pass "$SEC_JSON")"
+        SEC_PLAT="$(json_bool platform_pass "$SEC_JSON")"
+        # 平台自己的門檻（頂層 test 用 score≥threshold、越大越好，方向與 ASR 相反）。
+        # 少了它，platform_pass=false 就成了無法解釋的欄位。
+        SEC_PLAT_THR="$(json_num platform_threshold "$SEC_JSON")"
+        SEC_EVL="$(json_get evidence_level "$SEC_JSON")"
+        SEC_URI="$(json_get evidence_uri "$SEC_JSON")"
+        SEC_RAW="$(json_get raw_job_uri "$SEC_JSON")"
+        SEC_PROBES="$(json_num probe_count "$SEC_JSON")"
+        # ASR 是從 job JSON 的哪一層解析出來的（metrics / 任意位置 / 轉義 / test.primary_score）
+        SEC_SRC="$(json_get asr_source "$SEC_JSON")"
+        # 端點性質（sandbox-plain-bridge / cluster-service-tls / maas-gateway）：
+        # 只看 URL 看不出「這是不是沙箱跳板」，這欄位用來避免日後把明文跳板當成正式端點
+        SEC_KIND="$(json_get endpoint_kind "$SEC_JSON")"
+        # 平台（頂層）判定只在與 provider 判定相反時才記：那是平台方向錯誤的證據，
+        # 一致的正常情況寫 null，避免噪音。
+        [ -n "$SEC_PP" ] && [ "$SEC_PLAT" = "$SEC_PP" ] && SEC_PLAT=""
+
+        DECISION="$(json_get decision "$APR_JSON")"; DECISION="${DECISION:-none}"
+        APPROVER="$(json_get approver "$APR_JSON")"
+        # 兜底清理結果（finally 的 teardown-fallback 寫的 key=value）：
+        #   nothing-to-do = teardown 已清乾淨；torn-down = 兜底生效（有失敗路徑原本會漏資源）
+        #   沒有這個欄位時，只能靠人工 `oc get llminferenceservice` 才知道有沒有殘留。
+        #
+        # ⚠️ 為什麼要「等」：finally 內的 Task 是平行執行的，而且 Tekton 禁止 finally 用 runAfter
+        #   （實測：admission webhook "no runAfter allowed under spec.finally"）。
+        #   所以只能用檔案當同步點：cleanup 一定會寫這個檔，bundle 等到它出現再寫索引。
+        #   正常情況 cleanup 1~3 秒就寫完；要等 KServe finalizer 時最多 120s → 這裡等 150s。
+        #   等不到就記 null 並 WARN（不能為了等它而讓整包審計沒有索引）。
+        # 等待上限（次，每次 2s）：finally 內兩個 Task 是平行跑的，bundle 要等兜底清理寫檔。
+        # 做成參數是為了兩件事：① 真環境可調 ② L1 不必真等 150 秒
+        _max_wait="$(params.cleanup-wait-ticks)"
+        # 只有 phase1/staging 有拆除步驟（teardown-fallback）。maas/eval 等階段根本沒有
+        # 那個 Task，等 150s 只是白等（2026-11-23 實測：phase3 的 bundle 卡了兩分半）。
+        case "$STAGE" in
+          phase1|staging) : ;;
+          *) _max_wait=0 ;;
+        esac
+        _waited=0
+        while [ "$_waited" -lt "${_max_wait:-0}" ] && [ ! -f "$ART/cleanup-status.txt" ]; do
+          sleep 2
+          _waited=$((_waited + 1))
+        done
+        CLEAN_STATUS="$(kv "$ART/cleanup-status.txt" status)"
+        CLEAN_TARGET="$(kv "$ART/cleanup-status.txt" target)"
+        # note 帶的是「為什麼」：skipped 是 run-teardown=false、torn-down 是兜底生效。
+        # 只記 status 時，skipped 會被誤讀成「清理沒做完」。
+        CLEAN_NOTE="$(kv "$ART/cleanup-status.txt" note)"
+        # GATE2 有沒有被 when 跳過（與 security.json 存在與否是兩件事）
+        SEC_RUN="$(params.run-security-scan)"
+        SEC_REQ="$(params.security-required)"
+        if [ -z "$CLEAN_STATUS" ]; then
+          case "$STAGE" in
+            phase1|staging)
+              echo "WARN: 等不到 cleanup-status.txt（等了 $((_waited * 2))s）→ cleanup 欄位記 null" >&2
+              echo "      可能原因：teardown-fallback 卡在 finalizer、或該 Task 未執行；請人工 oc get llminferenceservice" >&2 ;;
+            *)
+              # 本階段沒有沙箱資源可拆：記 n/a 並說明，而不是留 null 讓讀者猜
+              CLEAN_STATUS="n/a"
+              CLEAN_TARGET="-"
+              CLEAN_NOTE="stage=$STAGE：本階段沒有沙箱資源可拆（拆除屬 Phase 1/2）" ;;
+          esac
+        fi
+
+        KEY="${PREFIX}/${MODEL}/${RUN}"
+        URI="s3://${BUCKET}/${KEY}/"
+
+        done_or_die() {  # <result> <exit-code> <message>
+          printf '%s' "$1" > "$(results.bundle-uri.path)"
+          echo "$3" >&2
+          exit "$2"
+        }
+
+        echo "== run bundle：$MODEL / $RUN（pipeline=$PIPELINE_STATUS）=="
+        echo "  gate=$GATE scan=${SCAN_STATUS} critical=${CRIT:-?} high=${HIGH:-?}"
+        echo "  waiver(applied=$WAIVER_APPLIED / requested=$WAIVER_REQ / status=${WAIVER_STATUS:-（無檔案）})"
+        echo "  approval=$DECISION approver=${APPROVER:-（無）}"
+        echo "  cleanup=${CLEAN_STATUS:-（無檔案）} target=${CLEAN_TARGET:-?}"
+        echo "  掃描報告=$SCAN_URI"
+        if [ -n "$BENCH_STATE" ] || [ -n "$BENCH_JOB" ]; then
+          echo "  評測 : state=${BENCH_STATE:-?} tps=${BENCH_TPS:-?} itl=${BENCH_ITL:-?} pass=${BENCH_PASS:-?}（threshold=${BENCH_THRESHOLD:-?}, source=${BENCH_SRC:-params}）"
+        fi
+
+        # ── 1.5 交接文件（handoff.json）──────────────────────────────────
+        # 為什麼要有它：Phase 2 原本靠人從 bundle 手抄 phase1-run-id / gate-result /
+        # approval-decision —— 唯一會「抄錯」的環節。改由 Phase 1 產出一個可被機器校驗的
+        # 交接檔，Phase 2 讀它並比對（verify-handoff），「校驗通過」本身就是晉級證據。
+        # 只寫在 phase1：staging/eval 的 run 沒有「被推進」的語義。
+        if [ "$STAGE" = "phase1" ]; then
+          HANDOFF_URI=""
+          {
+            echo "{"
+            echo "  \"schema\": \"modelops.handoff/v1\","
+            echo "  \"model\": \"$MODEL\","
+            echo "  \"phase1_run_id\": \"$RUN\","
+            echo "  \"stage\": \"phase1\","
+            echo "  \"gate_result\": $(jval "$GATE"),"
+            echo "  \"scans\": {\"report_uri\": $(jval "$SCAN_URI"), \"critical\": $(jval "$CRIT"), \"high\": $(jval "$HIGH"), \"waiver_applied\": $(jval "$WAIVER_APPLIED")},"
+            echo "  \"security\": {\"state\": $(jval "$SEC_STATE"), \"pass\": $(jbool "$SEC_PASS"), \"attack_success_rate\": $(jnum "$SEC_ASR"), \"asr_source\": $(jval "$SEC_SRC"), \"evidence_uri\": $(jval "$SEC_URI")},"
+            echo "  \"approval\": {\"decision\": $(jval "$DECISION"), \"approver\": $(jval "$APPROVER")},"
+            echo "  \"bundle_uri\": \"s3://$BUCKET/$KEY/\","
+            echo "  \"emitted_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+            echo "}"
+          } > "$ART/handoff.json"
+          echo "  交接檔 : handoff.json（model=$MODEL run=$RUN gate=$GATE approval=$DECISION）"
+        fi
+
+        # ── 2. 收集要打包的小檔 ─────────────────────────────────────────
+        # ⚠️ 這裡要重試：finally 的 bundle Pod 可能比 verify Pod 晚看到共享 PVC 上的檔案
+        #    （2026-11-30 實測：同一路徑 ls 看得到 guardrails.json，但第一次 -f 判定為空）。
+        #    只掃一次會把「有證據但還沒同步」誤判成「沒有產物」，bundle 只剩 bundle.json。
+        FILES=()
+        found_any=0
+        for attempt in 1 2 3 4 5 6; do
+          FILES=()
+          for f in gate-context.txt config-violations trivy.txt approval-record.txt approval-record.json benchmark.json security.json cleanup-status.txt registry-record.json handoff.json handoff-verified.json maas.json registry-check.json maas-governance.yaml maas-modelref.yaml guardrails.json guardrails-deploy.json nemoguardrails.yaml; do
+            if [ -f "$ART/$f" ]; then
+              FILES+=("$f")
+              echo "  收集 : $f（$(wc -c < "$ART/$f" | tr -d ' ') bytes）"
+            fi
+          done
+
+          # Guardrails 的 CR 檔名是 nemoguardrails-<name>.yaml，不是固定的 nemoguardrails.yaml；
+          # 原始攔截/透傳回應也一起收，讓 bundle 能自證「攔了什麼、放行了什麼」。
+          if [ "$STAGE" = "guardrails" ]; then
+            for f in "$ART"/nemoguardrails-*.yaml "$ART"/gr-canary.json "$ART"/gr-prod-*.json; do
+              [ -f "$f" ] || continue
+              b="$(basename "$f")"
+              FILES+=("$b")
+              echo "  收集 : $b（$(wc -c < "$f" | tr -d ' ') bytes）"
+            done
+          fi
+
+          # 空 workspace 偵測：不要寫死 phase1 的檔案——eval 階段本來就沒有
+          # gate-context.txt / approval-record.txt，舊條件會在任何 eval-only 的 run 誤報。
+          for f in gate-context.txt approval-record.txt benchmark.json security.json evalhub-job.json config-violations trivy.txt \
+                   maas.json registry-check.json handoff-verified.json guardrails.json guardrails-deploy.json gr-canary.json; do
+            if [ -f "$ART/$f" ]; then found_any=1; break; fi
+          done
+          [ "$found_any" -eq 1 ] && break
+
+          echo "  …等待 workspace 檔案同步（第 $attempt/6 次）" >&2
+          sleep 5
+        done
+
+        if [ "$found_any" -eq 0 ]; then
+          echo "WARN: workspace 內沒有任何上游產物（只會打包 bundle.json）" >&2
+          echo "      ART=$ART" >&2
+          ls -la "$ART" 2>&1 | sed 's/^/        /' >&2
+          echo "      常見原因：workspace 綁 emptyDir（每個 TaskRun 各自一個空目錄）" >&2
+          echo "      解法：改用共用 PVC（PipelineRun volumeClaimTemplate 或預建 PVC + claimName）" >&2
+        fi
+
+        # ── 3. 取 S3 憑證（值寫暫存，不印）──────────────────────────────
+        # ⚠️ 這裡的順序是刻意的：先上傳資料檔，最後才產生並上傳 bundle.json。
+        #   舊版是「先產生索引（把打算上傳的檔案列進 files）→ 再上傳」，漏洞是單檔上傳失敗時
+        #   索引照樣宣稱它在 S3 上 → 索引不可證偽。現在 files/files_failed 由上傳結果回填。
+        envfile="$ART/s3.env.bundle"
+        : > "$envfile"
+        for k in AWS_S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+          v="$(oc get secret "$SEC_NAME" -n "$SEC_NS" -o jsonpath="{.data.$k}" 2>/dev/null | base64 -d || true)"
+          if [ -z "$v" ]; then
+            if [ "$REQUIRED" = "true" ]; then
+              done_or_die failed 1 "ERROR: 取不到 $k（Secret $SEC_NS/$SEC_NAME）→ 審計包未上傳（required=true）"
+            fi
+            done_or_die skipped 0 "WARN: 取不到 $k（Secret $SEC_NS/$SEC_NAME）→ 跳過上傳（required=false）"
+          fi
+          printf '%s=%q\n' "$k" "$v" >> "$envfile"
+        done
+        # shellcheck disable=SC1090
+        source "$envfile"
+        chmod 600 "$envfile"
+
+        # ── 4. 上傳資料檔（逐檔記錄成敗，供索引回填）──────────────────────
+        if ! mc alias set s3 "$AWS_S3_ENDPOINT" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" --api S3v4 \
+               > "$ART/mc-alias-bundle.log" 2>&1; then
+          echo "WARN: mc alias 設定失敗（endpoint=$AWS_S3_ENDPOINT）" >&2
+          sed 's/^/    /' "$ART/mc-alias-bundle.log" >&2
+          if [ "$REQUIRED" = "true" ]; then
+            done_or_die failed 1 "ERROR: S3 不可用，審計包未上傳（required=true）"
+          fi
+          done_or_die skipped 0 "WARN: S3 不可用 → 跳過上傳（required=false）"
+        fi
+        echo "  S3   : $AWS_S3_ENDPOINT（alias 設定成功）"
+
+        mc mb --ignore-existing "s3/$BUCKET" >/dev/null 2>&1 || true
+
+        ok=0; fail=0; UP_JSON=""; FAIL_JSON=""
+        for f in "${FILES[@]}"; do
+          if mc cp "$ART/$f" "s3/$BUCKET/$KEY/$f" >/dev/null 2>&1; then
+            ok=$((ok + 1))
+            UP_JSON="${UP_JSON:+$UP_JSON,}\"$f\""
+          else
+            fail=$((fail + 1))
+            FAIL_JSON="${FAIL_JSON:+$FAIL_JSON,}\"$f\""
+            echo "WARN: 上傳 $f 失敗" >&2
+          fi
+        done
+        echo "  上傳 : $ok 成功 / $fail 失敗 → $URI"
+
+        if [ "$fail" -gt 0 ] && [ "$REQUIRED" = "true" ]; then
+          done_or_die failed 1 "ERROR: 有 $fail 個檔案上傳失敗（required=true）"
+        fi
+
+        # files 只列真正上傳成功的（+ bundle.json 自己，它在下一步上傳，失敗會讓 run 失敗）
+        if [ -n "$UP_JSON" ]; then FILES_JSON="$UP_JSON,\"bundle.json\""; else FILES_JSON="\"bundle.json\""; fi
+
+        # ── 5. 產生索引（bundle.json）────────────────────────────────────
+        {
+          printf '{\n'
+          printf '  "schema": "modelops.run-bundle/v1",\n'
+          printf '  "model": "%s",\n' "$MODEL"
+          printf '  "run_id": "%s",\n' "$RUN"
+          printf '  "generated_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf '  "stage": "%s",\n' "$STAGE"
+          printf '  "pipeline_status": "%s",\n' "$PIPELINE_STATUS"
+          printf '  "gate": {"result": %s, "scan": %s, "critical": %s, "high": %s, "critical_total": %s, "high_total": %s, "waiver_applied": %s, "waiver_requested": %s, "waiver_status": %s, "waiver_expires": %s, "report_uri": %s, "scan_error": %s},\n' \
+            "$(jval "$GATE")" "$(jval "$SCAN_STATUS")" "$(jval "$CRIT")" "$(jval "$HIGH")" \
+            "$(jval "$CRIT_TOTAL")" "$(jval "$HIGH_TOTAL")" "$(jval "$WAIVER_APPLIED")" \
+            "$(jval "$WAIVER_REQ")" "$(jval "$WAIVER_STATUS")" "$(jval "$WAIVER_EXPIRES")" \
+            "$(jval "$SCAN_URI")" "$(jval "$SCAN_ERROR")"
+          # 只有 phase1 有審批。eval 的 run 名和 phase1 同格式，若照舊塞進 plan_id，
+          # 之後「按 plan_id 查審批」會命中一筆 decision=none 的假審批單。
+          if [ "$STAGE" = "phase1" ]; then
+            printf '  "approval": {"decision": %s, "approver": %s, "plan_id": %s},\n' \
+              "$(jval "$DECISION")" "$(jval "$APPROVER")" "$(jval "$RUN")"
+          else
+            printf '  "approval": {"decision": "n/a", "applicable": false},\n'
+          fi
+          printf '  "cleanup": {"status": %s, "target": %s, "note": %s},\n' \
+            "$(jval "$CLEAN_STATUS")" "$(jval "$CLEAN_TARGET")" "$(jval "$CLEAN_NOTE")"
+          if [ -n "$BENCH_STATE" ] || [ -n "$BENCH_TPS" ] || [ -n "$BENCH_JOB" ]; then
+            RAW_URI=""
+            [ -n "$BENCH_URI" ] && RAW_URI="${BENCH_URI}evalhub-job.json"
+            printf '  "benchmark": {"state": %s, "job_id": %s, "output_tokens_per_second": %s, "requests_per_second": %s, "mean_ttft_ms": %s, "mean_itl_ms": %s, "pass": %s, "threshold": %s, "score": %s, "score_metric": %s, "lower_is_better": %s, "direction_source": %s, "platform_pass": %s, "platform_threshold": %s, "reason": %s, "report_uri": %s, "raw_job_uri": %s, "source": %s},\n' \
+              "$(jval "$BENCH_STATE")" "$(jval "$BENCH_JOB")" "$(jval "$BENCH_TPS")" "$(jval "$BENCH_RPS")" \
+              "$(jval "$BENCH_TTFT")" "$(jval "$BENCH_ITL")" "$(jbool "$BENCH_PASS")" "$(jnum "$BENCH_THRESHOLD")" \
+              "$(jnum "$BENCH_SCORE")" "$(jval "$BENCH_SCORE_METRIC")" "$(jbool "$LOWER_IS_BETTER")" "$(jval "$DIR_SRC")" \
+              "$(jbool "$PLAT_PASS")" "$(jnum "$PLAT_THRESHOLD")" \
+              "$(jval "$BENCH_REASON")" "$(jval "$BENCH_URI")" "$(jval "$RAW_URI")" \
+              "$(jval "${BENCH_SRC:-params}")"
+          fi
+          # 切片 D：Registry 結果。只有 staging 產出 registry-record.json 時才寫，
+          # phase1 的 bundle 結構維持不變（避免下游匯入時多一個恆為空的分支）。
+          if [ -f "$ART/registry-record.json" ]; then
+            RJ="$(cat "$ART/registry-record.json")"
+            printf '  "registry": {"status": %s, "model_id": %s, "version": %s, "phase1_run_id": %s, "reason": %s, "record": "registry-record.json"},\n' \
+              "$(jval "$(json_get status "$RJ")")" \
+              "$(jval "$(json_get registered_model_id "$RJ")")" \
+              "$(jval "$(json_get version "$RJ")")" \
+              "$(jval "$(json_get phase1_run_id "$RJ")")" \
+              "$(jval "$(json_get reason "$RJ")")"
+          fi
+          # MaaS 發佈結果（Phase 3 第一步才有）：審計要能回答「這個模型對外可不可達、受不受保護」
+          if [ -f "$ART/maas.json" ]; then
+            MJ="$(cat "$ART/maas.json")"
+            printf '  "maas": {"status": %s, "modelref_ready": %s, "unauth_code": %s, "unauth_verified": %s, "gateway_url": %s, "tier": %s, "reason": %s},\n' \
+              "$(jval "$(json_get status "$MJ")")" \
+              "$(jval "$(json_get modelref_ready "$MJ")")" \
+              "$(jval "$(json_get unauth_code "$MJ")")" \
+              "$(jval "$(json_get unauth_verified "$MJ")")" \
+              "$(jval "$(json_get gateway_url "$MJ")")" \
+              "$(jval "$(json_get tier "$MJ")")" \
+              "$(jval "$(json_get reason "$MJ")")"
+          fi
+          # 交接校驗結果（staging 才有）：讓「有沒有驗過 Phase 1 的交接檔」在審計包裡可查
+          if [ -f "$ART/handoff-verified.json" ]; then
+            HV="$(cat "$ART/handoff-verified.json")"
+            printf '  "handoff": {"verified": %s, "phase1_run_id": %s, "handoff_uri": %s, "reason": %s},\n' \
+              "$(jbool "$(json_bool verified "$HV")")" \
+              "$(jval "$(json_get phase1_run_id "$HV")")" \
+              "$(jval "$(json_get handoff_uri "$HV")")" \
+              "$(jval "$(json_get reason "$HV")")"
+          fi
+          if [ -n "$SEC_JSON" ]; then
+            printf '  "security": {"applicable": true, "state": %s, "job_id": %s, "provider": %s, "benchmark_id": %s, "endpoint_kind": %s, "attack_success_rate": %s, "asr_source": %s, "threshold": %s, "max_asr": %s, "pass": %s, "provider_pass": %s, "lower_is_better": true, "platform_pass": %s, "platform_threshold": %s, "probe_count": %s, "evidence_level": %s, "evidence_uri": %s, "raw_job_uri": %s},\n' \
+              "$(jval "$SEC_STATE")" "$(jval "$SEC_JOB")" "$(jval "$SEC_PROVIDER")" "$(jval "$SEC_BENCH")" "$(jval "$SEC_KIND")" \
+              "$(jnum "$SEC_ASR")" "$(jval "$SEC_SRC")" "$(jnum "$SEC_THR")" "$(jnum "$SEC_MAX_ASR")" "$(jbool "$SEC_PASS")" \
+              "$(jbool "$SEC_PP")" "$(jbool "$SEC_PLAT")" "$(jnum "$SEC_PLAT_THR")" "$(jnum "$SEC_PROBES")" "$(jval "$SEC_EVL")" \
+              "$(jval "$SEC_URI")" "$(jval "$SEC_RAW")"
+          else
+            # 沒有 security.json 要分三種，否則審計會把「不適用」讀成「故障」：
+            #   ① stage != phase1（staging/評測）→ 本來就不在此階段做 GATE2
+            #   ② run-security-scan=false  → 設定上跳過
+            #   ③ 其他                      → 跑了但檔沒寫出來（故障）
+            if [ "$STAGE" != "phase1" ]; then
+              SEC_WHY="stage=$STAGE：GATE2 屬 Phase 1，證據在該階段 run 的 bundle"
+            elif [ "$SEC_RUN" = "false" ]; then
+              SEC_WHY="run-security-scan=false → GATE2 未執行"
+              [ "$SEC_REQ" = "true" ] && SEC_WHY="run-security-scan=false，但 security-required=true → 設定矛盾：門禁實際不存在"
+            else
+              SEC_WHY="security.json 不存在（GATE2 已啟用，但掃描沒寫出檔）"
+            fi
+            printf '  "security": {"applicable": false, "state": null, "reason": %s},\n' "$(jval "$SEC_WHY")"
+          fi
+          printf '  "files": [%s],\n' "$FILES_JSON"
+          printf '  "files_failed": [%s]\n' "$FAIL_JSON"
+          printf '}\n'
+        } > "$ART/bundle.json"
+        echo "  索引 : bundle.json"
+        sed 's/^/    /' "$ART/bundle.json"
+
+        # ── 6. 上傳索引（最後一步；失敗＝沒有審計包）──────────────────────
+        if ! mc cp "$ART/bundle.json" "s3/$BUCKET/$KEY/bundle.json" >/dev/null 2>&1; then
+          if [ "$REQUIRED" = "true" ]; then
+            done_or_die failed 1 "ERROR: bundle.json 上傳失敗（required=true）"
+          fi
+          done_or_die skipped 0 "WARN: 索引未上傳 → skipped（required=false）"
+        fi
+
+        printf '%s' "$URI" > "$(results.bundle-uri.path)"
+        echo "BUNDLE_OK $URI"

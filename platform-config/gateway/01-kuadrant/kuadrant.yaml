@@ -1,0 +1,11 @@
+# Kuadrant CR —— 由 install_gateway.sh 建立；管理 label 供 cleanup.sh 驗證歸屬
+apiVersion: kuadrant.io/v1beta1
+kind: Kuadrant
+metadata:
+  name: kuadrant
+  namespace: kuadrant-system
+  labels:
+    app.kubernetes.io/managed-by: ai-model-governance-flow
+spec:
+  observability:
+    enable: true
