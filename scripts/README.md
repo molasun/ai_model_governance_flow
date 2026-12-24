@@ -90,20 +90,27 @@ bash scripts/patch-rhcl-operator.sh --check || bash scripts/patch-rhcl-operator.
 # 3. Connectivity Link + Gateway API
 bash scripts/install_gateway.sh
 
-# 4. MaaS 前置（PostgreSQL）
-bash scripts/install_maas.sh
+# 4. MaaS 前置（PostgreSQL）+ RHOAI 3.5／3.6 組件配置
+#    RHOAI 3.5：--dsc-profile rhoai-3.5（modelregistry／llamastackoperator）
+#    RHOAI 3.6：--dsc-profile rhoai-3.6（aiHub／data.featureStore；aipipelines 設 Removed）
+#    不指定時依 served DSC API version 自動判斷
+bash scripts/install_maas.sh --dsc-profile rhoai-3.6
+# RHOAI 3.5 請改用：bash scripts/install_maas.sh --dsc-profile rhoai-3.5
 
 # 5.（選用）治理資料面：與 MaaS 平台無依賴關係，可單獨安裝
-bash scripts/install_minio.sh            # 只有 mlflow 需要它
-bash scripts/install_model_registry.sh   # 獨立 PG，不依賴 minio
-bash scripts/install_mlflow.sh           # 前置：minio 的 mlflow bucket
-bash scripts/install_evalhub.sh          # 獨立 PG，不依賴 minio
+bash scripts/install_minio.sh            # 只有 mlflow 需要它（無版本參數）
+bash scripts/install_model_registry.sh --dsc-profile rhoai-3.6
+                                         # 3.6 → components.aiHub；3.5 用 --dsc-profile rhoai-3.5（modelregistry）
+                                         # 若 DSC 組件目前是 Removed，加 --enable-dsc
+bash scripts/install_mlflow.sh           # 3.5／3.6 相同（mlflowoperator）；DSC 未開才加 --enable-dsc
+bash scripts/install_evalhub.sh          # 3.5／3.6 相同（trustyai）；DSC 未開才加 --enable-dsc
 
 # 6.（選用）Phase 7 觀測性：Operator 需先手動安裝（本腳本不裝 operator）
+#    無 RHOAI 版本參數；--with-* 是功能開關
 bash scripts/install_observe.sh                          # LokiStack（usage logging）
-bash scripts/install_observe.sh --with-limitador-redis   # 另加 Limitador 的 Redis 持久化
+bash scripts/install_observe.sh --with-limitador-redis   # 另加 Limitador 的 Redis 持久化（需 Kuadrant 已就緒）
 
-# 7.（L3）模型註冊：三種模式共用同一條治理路徑
+# 7.（L3）模型註冊：三種模式共用同一條治理路徑（不需版本參數）
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
   --policy models/policies/opt-125m-sim.yaml --dry-run      # 先看渲染結果 + server-side 驗證
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
@@ -118,6 +125,19 @@ bash scripts/uninstall_model.sh --file models/simulated/opt-125m.yaml \
   --server <api> --token <tkn>
 ```
 
+**各步驟版本參數（RHOAI 3.5／3.6）**
+
+| 腳本 | RHOAI 3.5 | RHOAI 3.6 | 備註 |
+|------|-----------|-----------|------|
+| `install_maas.sh` | `--dsc-profile rhoai-3.5`（或省略） | `--dsc-profile rhoai-3.6`（或省略） | 省略時依 served DSC API version 自動判斷（v2→3.5、v3→3.6）；3.6 套用 `dsc/rhoai-3.6` |
+| `install_model_registry.sh` | `--dsc-profile rhoai-3.5`（或省略） | `--dsc-profile rhoai-3.6`（或省略） | 3.5 開 `components.modelregistry`、3.6 開 `components.aiHub`；`Removed` 時才加 `--enable-dsc` |
+| `install_mlflow.sh` | 無版本參數 | 無版本參數 | 兩版都是 `components.mlflowoperator`；`Removed` 時才加 `--enable-dsc` |
+| `install_evalhub.sh` | 無版本參數 | 無版本參數 | 兩版都是 `components.trustyai`；`Removed` 時才加 `--enable-dsc` |
+| `install_minio.sh` | 無版本參數 | 無版本參數 | 與 RHOAI 版本無關 |
+| `install_observe.sh` | 無版本參數 | 無版本參數 | `--with-*` 是功能開關，不是版本參數 |
+| `install_model.sh` / `uninstall_model.sh` / `maas-key.sh` | 無版本參數 | 無版本參數 | 依 MaaS CRD；DSC 版本差異由 `install_maas.sh` 處理 |
+| `cleanup.sh` | 無版本參數 | 無版本參數 | 依 `dsc-module-state` 記錄的欄位自動還原（含 `modelregistry`／`aiHub`） |
+
 **DSC 組件開關（optional 模組）**
 
 - registry / mlflow / evalhub 分別需要：
@@ -125,7 +145,8 @@ bash scripts/uninstall_model.sh --file models/simulated/opt-125m.yaml \
   - RHOAI 3.6：registry 是 `components.aiHub`；mlflow／trustyai 路徑相同
 - `install_maas.sh`、`install_model_registry.sh` 與 cleanup 依 served DSC API version 分支；
   也可用 `--dsc-profile rhoai-3.5|rhoai-3.6` 明確指定。
-- 本專案的 DSC 清單已開啟；若集群上是 `Removed`，模組會**明確失敗並印出指令**。
+- `install_mlflow.sh`、`install_evalhub.sh`、`install_minio.sh`、`install_observe.sh` **不需要**版本參數。
+- 本專案 3.6 DSC 已開啟 `aiHub`／`mlflowoperator`／`trustyai`；若集群上是 `Removed`，對應腳本會**明確失敗並印出指令**，加上 `--enable-dsc` 即可。
 - `--enable-dsc` 由腳本以**欄位級 merge patch** 開啟，不動兄弟欄位。
 - 原值寫入 ConfigMap `redhat-ods-applications/dsc-module-state`，格式為 `orig|owners`。
 - 多模組共用同一開關時，以 refcount 管理持有者。
@@ -276,7 +297,7 @@ bash scripts/install_observe.sh --server https://api.x:6443 --token <tkn> --inse
 - **COO 1.5.7+ 寫入權限**：COO 對 PersesDashboard／PersesDatasource 改為兩層授權（`perses.dev` + 虛擬 group `authorization.observability.openshift.io`）；RHOAI KServe 或監控級聯建立 Perses 資源被拒時，需在 `redhat-ods-monitoring` 綁定 `persesdashboard-editor-role`／`persesdatasource-editor-role`，詳見 `platform-config/observability/README.md` 的「COO 1.5.7+：Perses 寫入權限」。
 - **`--with-telemetry`**：patch tenant 的 `spec.telemetry.enabled`，等 `TelemetryPolicy` 與 Istio `Telemetry` 出現。
 - **`--with-usage-logging`**：patch `configs.maas.opendatahub.io/default` 的 `spec.usageLogging`，等 EnvoyFilter、OTelCollector、Perses；**沒有這步 Loki 不會有資料**。
-- **`--with-limitador-redis`**：建立 Redis 並 patch Limitador，重啟前後比對 `DBSIZE`。
+- **`--with-limitador-redis`**：建立 Redis 並 patch Limitador，重啟前後比對 `DBSIZE`。**不依 RHOAI 3.5／3.6 分支，沒有版本參數**；依賴的是 RHCL／Kuadrant 的 `Limitador/limitador`（`kuadrant-system`）與 `spec.storage.redis.configSecretRef.name`（RHCL 1.4／1.5 文件皆為同一介面），需先完成 `install_gateway.sh` 讓 Kuadrant 就緒。若叢集是 RHOAI 3.6 搭配 RHCL 1.5，Limitador CR 仍由 Kuadrant 管理，腳本不需改參數；找不到 `limitador/limitador` 時 Step 7 會 WARN 並跳過。
 - **MinIO 來源**：`auto` 優先沿用 `minio-dev`；`shared` 強制沿用；`dedicated` 自建。shared 模式下刪 `minio-dev` 會讓 LokiStack 失去後端。
 - **LokiStack SC**：`spec.storageClassName` 是 CRD 必填；清單用 `.tmpl`，預設取叢集 default SC，可用 `--storage-class` 覆寫。
 - **讀取重試**：CSV／CRD／Subscription 查詢走 `_oc_get_retry`（3 次）；看到「查詢失敗」不要誤判成 operator 沒裝。
