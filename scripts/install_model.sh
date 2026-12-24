@@ -288,11 +288,11 @@ if [ "$OFFLINE" = false ]; then
     simulated|internal)
       crd_exists llminferenceservices.serving.kserve.io \
         && pass "CRD llminferenceservices.serving.kserve.io 存在" \
-        || die "缺少 LLMInferenceService CRD —— 請先完成 install_maas.sh（RHOAI 3.5 的 aigateway 模組）" ;;
+        || die "缺少 LLMInferenceService CRD —— 請先完成 install_maas.sh（RHOAI 3.5／3.6 的 aigateway 模組）" ;;
     external)
       crd_exists externalproviders.inference.opendatahub.io \
         && pass "CRD externalproviders.inference.opendatahub.io 存在" \
-        || die "缺少 ExternalProvider CRD —— 需 RHOAI 3.5 且 aigateway/modelsAsAService 已 Managed"
+        || die "缺少 ExternalProvider CRD —— 需 RHOAI 3.5／3.6 且 aigateway/modelsAsAService 已 Managed"
       crd_exists externalmodels.inference.opendatahub.io \
         && pass "CRD externalmodels.inference.opendatahub.io 存在" \
         || die "缺少 ExternalModel CRD" ;;

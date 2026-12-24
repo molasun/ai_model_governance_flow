@@ -1,0 +1,101 @@
+# DataScienceCluster —— RHOAI 3.6 組件開關配置（OCP 4.22 + RHOAI 3.6）
+#
+# 與 rhoai-3.5 的差異（由 install_maas.sh 依 served API version 選擇）：
+#   - apiVersion: datasciencecluster.opendatahub.io/v3
+#   - modelregistry → aiHub（instancesNamespace）
+#   - feastoperator → data.featureStore
+#   - llamastackoperator／trainingoperator 在 v3 schema 已不存在，不再宣告
+#   - dashboard 改為 standard／maasPortal 子組件
+#
+# 治理說明：default-dsc 由 RHOAI operator 建立與管理，本檔為「配置覆蓋」。
+#   - 不加 managed-by label；cleanup 不會刪除整個 DSC。
+#   - 保留 modified-by annotation，讓 cleanup maas 還原 MaaS 開關
+#     （aigateway.modelsAsAService → Removed）。
+#   - maasPortal 預設 Removed：MaaS API／CRD／授權不依賴它；若需 Dashboard
+#     的 MaaS Portal UI，再把此值改為 Managed。
+#   - aigateway.modelsAsAService 在 3.6 仍是 MaaS 核心開關。
+kind: DataScienceCluster
+apiVersion: datasciencecluster.opendatahub.io/v3
+metadata:
+  name: default-dsc
+  labels:
+    app.kubernetes.io/name: datasciencecluster
+  annotations:
+    governance.modelops/modified-by: ai-model-governance-flow
+spec:
+  components:
+    # -- AI Pipelines (Kubeflow Pipelines)：本專案用 OpenShift Pipelines/Tekton，
+    #    3.6 不啟用，避免 DSPO／Argo／monitoring 未就緒拖累 DSC；需要時改 Managed --
+    aipipelines:
+      managementState: Removed
+    # -- Dashboard：standard 保留，MaaS Portal 選配 --
+    dashboard:
+      standard:
+        managementState: Managed
+      maasPortal:
+        managementState: Removed
+    # -- AI Gateway (MaaS modularization, RHOAI 3.6) —— MaaS 核心 --
+    aigateway:
+      aiGrid: {}
+      batchGateway:
+        managementState: Removed
+      managementState: Managed
+      modelsAsAService:
+        managementState: Managed
+    # -- KServe (model serving) --
+    kserve:
+      managementState: Managed
+      modelExpress:
+        managementState: Removed
+      nim:
+        airGapped: false
+        managementState: Managed
+      rawDeploymentServiceConfig: Headed
+    # -- Kueue --
+    kueue:
+      autoCreateQueues: false
+      defaultClusterQueueName: default
+      defaultLocalQueueName: default
+      managementState: Removed
+    # -- OGX (required for GenAI Studio / Playground) --
+    ogx:
+      managementState: Managed
+    # -- MLflow Operator --
+    mlflowoperator:
+      managementState: Managed
+    # -- Model Registry（3.6 改名為 aiHub）--
+    aiHub:
+      instancesNamespace: rhoai-model-registries
+      managementState: Managed
+    # -- Data / Feast（3.6 以 data.featureStore 表示）--
+    data:
+      dataRegistry: {}
+      featureStore:
+        managementState: Managed
+    # -- Ray --
+    ray:
+      managementState: Managed
+    # -- Trainer --
+    trainer:
+      managementState: Removed
+    # -- TrustyAI (evaluation) --
+    trustyai:
+      eval:
+        lmeval:
+          permitCodeExecution: deny
+          permitOnline: deny
+      managementState: Managed
+      mcpGuardrailsMode: false
+    # -- Workbenches --
+    workbenches:
+      managementState: Managed
+      workbenchNamespace: rhods-notebooks
+      workbenchesV2:
+        managementState: Removed
+    # -- 其他 RHOAI 3.6 元件：保留原始狀態，避免 apply 時被 prune --
+    mcplifecycleoperator:
+      managementState: Managed
+    sparkoperator:
+      managementState: Removed
+    databaseservice:
+      managementState: Removed

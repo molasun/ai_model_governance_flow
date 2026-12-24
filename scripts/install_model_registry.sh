@@ -6,8 +6,8 @@
 #   治理流水線的 register / update-registry 步驟依賴此模組；未安裝時應跳過該步驟。
 #
 # 前置：
-#   RHOAI operator 已安裝，且 DataScienceCluster 的 modelregistry 為 Managed
-#   （本專案 platform-config/maas 已開啟，registriesNamespace=rhoai-model-registries）。
+#   RHOAI operator 已安裝，且 DataScienceCluster 的 Model Registry 組件為 Managed
+#   （RHOAI 3.5：modelregistry；3.6：aiHub；instancesNamespace=rhoai-model-registries）。
 #   若為 Removed：加 --enable-dsc 由本腳本開啟；不加則失敗並提示指令。
 #
 # 使用方式：
@@ -15,13 +15,16 @@
 #   bash scripts/install_model_registry.sh --size 30Gi --storage-class gp3-csi --db-password 'xxx'
 #   bash scripts/install_model_registry.sh --dry-run
 #   bash scripts/install_model_registry.sh --enable-dsc
+#   bash scripts/install_model_registry.sh --dsc-profile rhoai-3.6 --enable-dsc
 #   bash scripts/install_model_registry.sh --server https://api.x:6443 --token <tkn> [--insecure]
 #
 # 參數：
 #   --size <capacity>      PG 的 PVC 大小；預設 20Gi。
 #   --storage-class <SC>   指定 StorageClass；預設取叢集 default SC。
 #   --db-password <pw>     PG 密碼；預設 registry-demo-pg，會寫入兩份 Secret。
-#   --enable-dsc           modelregistry 不是 Managed 時，以欄位級 patch 開啟。
+#   --enable-dsc           Model Registry 組件不是 Managed 時，以欄位級 patch 開啟。
+#   --dsc-profile <profile> DSC 分支：rhoai-3.5（modelregistry）／rhoai-3.6（aiHub）；
+#                          未指定時依 served API version 自動判斷。
 #   --dry-run              只印動作，不變更叢集。
 #   --server <url>         Kubernetes API server；優先於 OC_SERVER。
 #   --token <token>        API token；優先於 OC_TOKEN。
@@ -32,6 +35,7 @@
 # 環境變數：
 #   OC_SERVER / OC_TOKEN   未給 CLI 參數時的認證來源。
 #   ENABLE_DSC             設為 true 時，等同加上 --enable-dsc。
+#   DSC_PROFILE            DSC 分支（rhoai-3.5／rhoai-3.6）；CLI 優先。
 #   NO_COLOR               設為非空值時停用 ANSI 顏色。
 #   TMPDIR                 rendered manifest 的暫存目錄；預設 /tmp。
 #
@@ -44,7 +48,7 @@
 #     lib/k8s-check.sh       operator_ready / csv_line。
 #     lib/dsc.sh             dsc_enable / dsc_flush / dsc_wait_crd。
 #   執行期命令：
-#     oc、sed、awk、grep、head、mktemp、rm、sleep；PG Pod 內 pg_isready。
+#     oc、sed、awk、grep、head、tr、mktemp、rm、sleep；PG Pod 內 pg_isready。
 #   platform-config：
 #     platform-config/module/01-model-registry、module/_shared/postgres.yaml.tmpl。
 #
@@ -91,6 +95,7 @@ MR_NAME="user-registry"
 SERVER="${OC_SERVER:-}"; TOKEN="${OC_TOKEN:-}"; INSECURE=false
 DRY_RUN=false
 ENABLE_DSC="${ENABLE_DSC:-false}"
+DSC_PROFILE="${DSC_PROFILE:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -105,6 +110,12 @@ while [ $# -gt 0 ]; do
       PG_PASSWORD="$2"; shift 2 ;;
     --dry-run)        DRY_RUN=true; shift ;;
     --enable-dsc)     ENABLE_DSC=true; shift ;;
+    --dsc-profile)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--dsc-profile 需要 rhoai-3.5 或 rhoai-3.6"
+      case "$2" in
+        rhoai-3.5|rhoai-3.6) DSC_PROFILE="$2"; shift 2 ;;
+        *) die "--dsc-profile 只接受 rhoai-3.5 或 rhoai-3.6（目前：$2）" ;;
+      esac ;;
     --server)
       [ $# -ge 2 ] || die "--server 需要一個 URL"
       SERVER="$2"; shift 2 ;;
@@ -161,25 +172,39 @@ mr_ready() {
 # 目的：檢查 DSC modelregistry 開關、operator/CRD 與 StorageClass。
 step "Step 0：前置檢查（DSC 組件 / operator / CRD / StorageClass）"
 require_oc_login
+
+_resolved_profile="$(dsc_profile_resolve "$DSC_PROFILE")"; _profile_rc=$?
+if [ "$_profile_rc" -ne 0 ]; then
+  if [ "$_profile_rc" -eq 2 ]; then
+    die "DSC_PROFILE 無效：${DSC_PROFILE}（只接受 rhoai-3.5 或 rhoai-3.6）"
+  fi
+  die "無法判斷 DataScienceCluster API version；請用 --dsc-profile rhoai-3.5|rhoai-3.6 明確指定"
+fi
+DSC_PROFILE="$_resolved_profile"
+REGISTRY_COMPONENT="$(dsc_registry_component "$DSC_PROFILE")"
+REGISTRY_FIELD="$(dsc_registry_field "$DSC_PROFILE")"
+info "DSC profile=$DSC_PROFILE，Model Registry 組件路徑=$REGISTRY_FIELD"
+
 if operator_ready rhods >/dev/null 2>&1; then
   pass "RHOAI operator 已就緒（CSV Succeeded）"
 else
   warn "找不到 rhods-operator 的 Succeeded CSV（若使用其他安裝方式可忽略）"
 fi
 
-# DSC 增量開關：Model Registry 需要 spec.components.modelregistry=Managed
+# DSC 增量開關：Model Registry 在 3.5 是 components.modelregistry，
+#   在 3.6 是 components.aiHub。
 #   已為 Managed → 只確認，不登記歸屬（cleanup 不會關掉不是本模組開的組件）
 #   否則需 --enable-dsc：以欄位級 merge patch 開啟，並記錄原值供 cleanup 還原
-dsc_enable registry components.modelregistry.managementState || FAILED=$((FAILED+1))
+dsc_enable registry "$REGISTRY_FIELD" || FAILED=$((FAILED+1))
 dsc_flush || FAILED=$((FAILED+1))
 [ "$FAILED" -gt 0 ] && module_finish "$MODULE_NAME"
 
 if [ "$DRY_RUN" = true ] && [ "$DSC_LAST_ACTION" = "pending" ]; then
-  info "[dry-run] 略過 CRD 檢查（modelregistry 開關尚未實際套用）"
+  info "[dry-run] 略過 CRD 檢查（${REGISTRY_COMPONENT} 開關尚未實際套用）"
 else
   dsc_wait_crd modelregistries.modelregistry.opendatahub.io 300 || true
   require_crd modelregistries.modelregistry.opendatahub.io \
-    "確認 DataScienceCluster 的 modelregistry.managementState=Managed：oc get dsc default-dsc -o yaml" \
+    "確認 DataScienceCluster 的 ${REGISTRY_COMPONENT}.managementState=Managed：oc get dsc default-dsc -o yaml" \
     || FAILED=$((FAILED+1))
 fi
 preflight_storage "$PG_SIZE" "$PG_SC" || FAILED=$((FAILED+1))
@@ -191,7 +216,7 @@ step "Step 1：Namespace（model-registries-db / rhoai-model-registries）"
 run oc apply -f "$MODULE_DIR/namespace-db.yaml"       || die "套用 namespace-db.yaml 失敗"
 run oc apply -f "$MODULE_DIR/namespace-registry.yaml" || die "套用 namespace-registry.yaml 失敗"
 pass "Namespace 已就緒"
-info "rhoai-model-registries 必須等於 DSC 的 registriesNamespace（本專案為預設值）"
+info "rhoai-model-registries 必須等於 DSC 的 ${REGISTRY_COMPONENT} namespace（3.5 registriesNamespace／3.6 instancesNamespace）"
 
 # ==== Step 2：PostgreSQL ====
 # 目的：渲染並套用獨立 PostgreSQL，等待 Deployment 與 pg_isready。

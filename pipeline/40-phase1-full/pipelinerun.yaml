@@ -100,7 +100,7 @@ spec:
     # ── 人工門禁（現在是最後一步：批准「推進到 staging」）──────────────
     # 3600s 與上游一致。逾時 = 拒絕（fail-closed），PipelineRun 直接 Failed。
     - name: approval-timeout-seconds
-      value: "120"
+      value: "600"
     - name: approval-api-url
       value: "" # 留空 = ConfigMap 後端；填 URL = 外部審批 API
     - name: auto-approve

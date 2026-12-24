@@ -54,18 +54,9 @@ oc --context="$CTX_GPU" whoami
 oc --context="$CTX_GR" whoami
 ```
 
-> 叢集 domain 若改變，只需改 `CTX_*` 與 `GPU_ROUTE`；後續命令都用變數。
+> 集群 domain 若改變，只需改 `CTX_*` 與 `GPU_ROUTE`；後續命令都用變數。
 
-### 1.2 本機驗證腳本
-
-所有 L1 契約測試（舊階段 12 個 + phase3 4 個）與 verify/precheck 腳本已移到
-**gitignored** 的 `local-validation/`（本機目錄，不在 git）。用戶流程不需要 L1；
-`pipeline/` 已沒有 `.sh`，叢集操作/診斷腳本集中在 `scripts/Pipeline/`。
-
-需要跑 L1 時，見本機 `local-validation/README.md` 的 `run-archived.sh` 用法；
-這不屬於用戶叢集流程。
-
-### 1.3 模型位址
+### 1.2 模型位址
 
 ```bash
 oc --context="$CTX_GPU" get route qwen25-3b -n ai501
@@ -110,9 +101,9 @@ curl -sk "$GPU_ROUTE/v1/chat/completions" \
 
 ---
 
-## 3. 跨叢集驗證
+## 3. 跨集群驗證
 
-從護欄叢集 `ai-staging` 打 GPU 模型 Route：
+從護欄集群 `ai-staging` 打 GPU 模型 Route：
 
 ```bash
 oc --context="$CTX_GR" \
@@ -128,8 +119,8 @@ oc --context="$CTX_GR" \
 cross=200
 ```
 
-`503` 先查模型 Route；`000` 查跨叢集網路或 DNS。`--rm` 必須搭配 `-i`，否則會報
-`--rm should only be used for attached containers`。
+* `503` 先查模型 Route
+* `000` 查跨集群網路或 DNS
 
 ---
 

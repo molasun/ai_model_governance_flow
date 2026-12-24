@@ -169,6 +169,113 @@ oc get pods -n kuadrant-system | grep -i limitador
 oc logs -n kuadrant-system deploy/limitador --tail=30   # 確認已連上 redis
 ```
 
+## COO 1.5.7+：Perses 寫入權限（RHOAI KServe 踩坑）
+
+COO 1.5.7 起（CVE-2026-133354 修補）對 COO CR 的寫入改為**兩層授權**：除了原本
+`perses.dev` 的 RBAC，還必須有虛擬 API group `authorization.observability.openshift.io`
+的對應權限。透過 namespace 的 `edit`／`admin` 角色繼承的權限已不再足夠，必須在目標
+namespace 明確綁定 COO 提供的 editor ClusterRole。
+
+### 典型症狀（RHOAI 3.6 `KserveReady=False`）
+
+```text
+KserveReady=False DeployFailed
+... redhat-ods-monitoring/dashboard-2-llm-d-traffic-admin
+... apply failed perses.dev/v1alpha2, Kind=PersesDashboard
+... ValidatingAdmissionPolicy 'authorize-cr-writes.observability.openshift.io'
+denied request: COO requires create permission on
+persesdashboards.authorization.observability.openshift.io
+in namespace "redhat-ods-monitoring"
+```
+
+被拒的 ServiceAccount 為 `system:serviceaccount:redhat-ods-applications:kserve-module-controller-manager`。
+這不是 MaaS 故障；`install_maas.sh` 的 MaaS 判定只看 `aigateway.modelsAsAService`、MaaS CRD 與
+`maas-api`，但 DSC 整體會停在 `NotReady`。
+
+### 確認 COO 版本與官方 Role
+
+```bash
+oc get csv -n openshift-cluster-observability-operator \
+  -o custom-columns=NAME:.metadata.name,VERSION:.spec.version,PHASE:.status.phase
+oc get clusterrole persesdashboard-editor-role -o yaml
+oc get clusterrole persesdatasource-editor-role -o yaml
+```
+
+官方 `persesdashboard-editor-role` 已包含兩層規則，不要自己只建虛擬 group 的 Role：
+
+- `perses.dev/persesdashboards`：`create delete get list patch update watch`
+- `perses.dev/persesdashboards/status`：`get`
+- `authorization.observability.openshift.io/persesdashboards`：`create delete update`
+
+### 修正：綁定官方 ClusterRole
+
+```bash
+oc apply -f - <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kserve-persesdashboard-editor
+  namespace: redhat-ods-monitoring
+subjects:
+  - kind: ServiceAccount
+    name: kserve-module-controller-manager
+    namespace: redhat-ods-applications
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: persesdashboard-editor-role
+EOF
+```
+
+若後續錯誤提到 `persesdatasources`，再以同樣方式綁定 `persesdatasource-editor-role`。
+
+### 驗證
+
+`authorization.observability.openshift.io` 是虛擬 group，不會出現在 API discovery；因此
+`oc auth can-i create persesdashboards.authorization.observability.openshift.io` 會出現
+`the server doesn't have a resource type ...` 並回 `no`，**不能拿來判斷 RBAC 是否生效**。
+請直接送 `SubjectAccessReview`：
+
+```bash
+oc create -f - -o yaml <<'EOF'
+apiVersion: authorization.k8s.io/v1
+kind: SubjectAccessReview
+spec:
+  user: system:serviceaccount:redhat-ods-applications:kserve-module-controller-manager
+  resourceAttributes:
+    verb: create
+    group: authorization.observability.openshift.io
+    resource: persesdashboards
+    namespace: redhat-ods-monitoring
+EOF
+# 看 status.allowed: true；update／delete 也應為 true
+```
+
+實際 `perses.dev` 權限可直接用 `oc auth can-i` 檢查：
+
+```bash
+oc auth can-i create persesdashboards.perses.dev \
+  -n redhat-ods-monitoring \
+  --as=system:serviceaccount:redhat-ods-applications:kserve-module-controller-manager
+```
+
+完成後重新觸發 KServe reconcile，並確認 DSC condition：
+
+```bash
+oc rollout restart deployment/kserve-module-controller-manager -n redhat-ods-applications
+oc logs -n redhat-ods-applications deploy/kserve-module-controller-manager --tail=100 \
+  | grep -i -E 'perses|forbidden|dashboard|error'
+oc get dsc default-dsc \
+  -o jsonpath='{range .status.conditions[?(@.type=="KserveReady")]}{.status} {.reason} {.message}{"\n"}{end}'
+```
+
+### 關於舊的 ValidatingAdmissionPolicy
+
+COO 1.5.7+ 已改用內建 admission webhook，取代 1.5.6 的 workaround ValidatingAdmissionPolicy。
+若叢集仍看到 `authorize-cr-writes.observability.openshift.io` 且沒有 COO 的 ownerReference，
+可在**官方 RoleBinding 已生效後**移除此舊 workaround VAP；但 webhook 仍會檢查同一虛擬權限，
+單獨刪 VAP 不會解決權限問題。參考：[Red Hat KB 7151109](https://access.redhat.com/solutions/7151109)。
+
 ## 用法
 
 ### 一鍵腳本

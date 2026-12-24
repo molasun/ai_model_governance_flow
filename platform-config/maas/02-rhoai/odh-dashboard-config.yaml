@@ -1,4 +1,4 @@
-# OdhDashboardConfig —— RHOAI Dashboard 功能開關（OCP 4.22 + RHOAI 3.5）
+# OdhDashboardConfig —— RHOAI Dashboard 功能開關（OCP 4.22 + RHOAI 3.5／3.6）
 #
 # 治理說明：odh-dashboard-config 由 RHOAI operator 建立（dashboard 安裝時自動產生），
 #           本檔為「配置覆蓋」。

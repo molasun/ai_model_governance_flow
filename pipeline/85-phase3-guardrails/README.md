@@ -96,11 +96,45 @@ oc get pipelinerun -n modelops-pipelines \
   --sort-by=.metadata.creationTimestamp | tail -1
 ```
 
-`model-base-url` 必須先確認外部可達：
+### Model endpoint 定義
+
+三個名稱不要混用：
+
+| 名稱 | 用途 | 範例 |
+|---|---|---|
+| `model-name` / `MODEL_NAME` | KServe／Deployment 資源名；也用來產生 guardrail CR 名稱 | `opt-125m-sim` |
+| `model-id` / `MODEL_ID` | 送給模型 API 的 `model` 欄位 | `facebook/opt-125m`、`qwen25-3b` |
+| `model-base-url` / `MODEL_BASE_URL` | OpenAI 相容的模型 base URL | `http://.../v1` |
+
+`MODEL_BASE_URL` 的規則：
+
+- 必須是完整的 OpenAI 相容 base URL，結尾包含 `/v1`。
+- 護欄會往後接 `/chat/completions`，不要再重複加 `/v1`。
+- 這是**模型端點**，不是 MaaS 對外入口，也不是 `/maas-api`。
+- 護欄目前不帶 MaaS API key；請用叢集內 bridge、無鑑權的內部 Service，或可直連的模型 Route。
+- `run-guardrail-policy.sh` 的 `MODEL_BASE_URL` 與 `pipelinerun.yaml` 的 `model-base-url` 是同一個概念。
+
+常見值：
+
+```text
+# 沙箱／staging 的明文 bridge
+http://opt-125m-sim-http-bridge.ai-staging.svc.cluster.local:8080/v1
+
+# 已建立的 qwen Route（無鑑權）
+https://qwen25-3b-ai501.apps.ocp.vdbjx.sandbox3675.opentlc.com/v1
+```
+
+先確認端點可被 guardrail Pod 呼叫：
 
 ```bash
-curl -sk -o /dev/null -w '%{http_code}\n' <base>/models   # 期望 200
+curl -sk -o /dev/null -w '%{http_code}\n' \
+  "${MODEL_BASE_URL%/}/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":8}"
+# 期望 200
 ```
+
+> `MODEL_NAME` 只影響資源命名與審計，不會自動變成請求的 model id；若模型自稱 id 與資源名不同，必須明確設定 `MODEL_ID`。
 
 L1 契約測試在 `local-validation/`，不在 repo；本目錄只維護 L2 與實測證據。
 
@@ -139,11 +173,16 @@ pipeline/85-phase3-guardrails/policies/
 # 看 policy 欄位與邊界
 cat pipeline/85-phase3-guardrails/policies/_schema.md
 
+# 從 repo 根目錄執行；MODEL_BASE_URL 必填
 # 只印 PipelineRun，不建立
+MODEL_BASE_URL=http://opt-125m-sim-http-bridge.ai-staging.svc.cluster.local:8080/v1 \
+MODEL_ID=facebook/opt-125m \
 DRY_RUN=1 bash scripts/Pipeline/run-guardrail-policy.sh \
   pipeline/85-phase3-guardrails/policies/pii-email-output.yaml
 
-# 實際跑
+# 實際建立 PipelineRun
+MODEL_BASE_URL=http://opt-125m-sim-http-bridge.ai-staging.svc.cluster.local:8080/v1 \
+MODEL_ID=facebook/opt-125m \
 bash scripts/Pipeline/run-guardrail-policy.sh \
   pipeline/85-phase3-guardrails/policies/pii-email-output.yaml
 ```

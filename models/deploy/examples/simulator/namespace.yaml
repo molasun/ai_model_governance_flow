@@ -1,0 +1,12 @@
+# 模型命名空間（共用，不放進 kustomization，避免 delete -k 誤刪）
+#
+# 此命名空間必須帶 maas.opendatahub.io/gateway-access=true，
+# 否則 LLMInferenceService 的 HTTPRoute 無法掛上 maas-default-gateway。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+  labels:
+    maas.opendatahub.io/gateway-access: "true"
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/generated-namespace: "true"

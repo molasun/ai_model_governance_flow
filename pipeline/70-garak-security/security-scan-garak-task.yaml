@@ -97,7 +97,7 @@ spec:
         false = 只記錄不阻斷（試跑或沒有真模型時使用）。
     - name: timeout-minutes
       type: string
-      default: "45"
+      default: "60"
       description: 輪詢上限。quick 實測 131s；owasp_llm_top10 / avid 官方說明 30 分鐘以上
     - name: poll-seconds
       type: string
@@ -769,4 +769,3 @@ spec:
         esac
 
         echo "  GATE2 PASS：ASR=${ASR:-?} ≤ max-asr=$MAX，證據已落 $URI"
-

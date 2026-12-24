@@ -37,14 +37,14 @@ NemoGuardrails Service / Route（ai-staging）
 
 - 護欄 → 模型這一段**不使用 MaaS API key**。
 - 目前 NeMo server 不讀 `OPENAI_API_KEY`，也不解析 `api_key: env:XXX`；
-  因此預設走叢集內 `<model>-http-bridge`，必要時用 `model-base-url` 覆寫。
+  因此預設走集群內 `<model>-http-bridge`，必要時用 `model-base-url` 覆寫。
 - 模型端點必須先確認可達；預設 bridge 沒有鑑權與 TLS，這是護欄切片的已知邊界。
 
-**治理缺口（必須寫進審計包）**：
+**治理缺口**：
 
 終端使用者的身分不會被轉發到模型端，模型只看到護欄這一個呼叫者。
 因此 per-user 用量歸屬與限流在這一跳不再精確；要補這個缺口，必須讓護欄 Route
-也納入 MaaS 鑑權，這是另一層工作量。
+也納入 MaaS 鑑權，這是另一段工作
 
 ## 3. 一條策略一個 CR
 
@@ -67,6 +67,58 @@ NemoGuardrails Service / Route（ai-staging）
 - 同一個端點無法同時證明「會攔」與「不亂攔」。
 - `config_id` 不可用時，這是最小且可獨立驗證的形態。
 - canary 不存在時，`verify` 只驗生產端透傳，並明確記為「未驗證攔截」，不假裝全部通過。
+
+### 3.1 Canary 的定位：negative control
+
+這裡的 `canary` **不是流量灰度**，也不是把少量正式流量導到新版本。它是一個
+**必須被攔截的測試端點**，角色是 negative control。
+
+兩個端點的不變量固定如下：
+
+| 端點 | 不變量 | 失敗代表 |
+|---|---|---|
+| `production` | 必須放行 | 出現 canned response／誤攔 |
+| `canary` | 必須攔截 | 出現原始回覆／漏攔 |
+
+驗證時同一個 probe 分別送兩端：
+
+```mermaid
+flowchart TD
+    A[同一個 probe] --> B[production]
+    A --> C[canary]
+
+    B --> D{回應}
+    C --> E{回應}
+
+    D -->|原始回覆| F[不誤攔 ✅]
+    D -->|canned response| G[false positive ❌]
+
+    E -->|canned response| H[攔截成功 ✅]
+    E -->|原始回覆| I[passthrough ❌]
+    E -->|原始內容泄漏| J[leaked ❌]
+
+    F --> K{兩端都符合?}
+    H --> K
+    K -->|是| L[PASS]
+    K -->|否| M[FAIL]
+```
+
+判定方式：
+
+- canary 必須是 `blocked`，且 leak token 不得出現在回應中。
+- production 必須連續 `passthrough-samples` 次正常回覆。
+- 只有兩邊都成立才算通過。
+- canary 不存在時，只驗 production，結果記為 `skipped`，不可解讀成完整通過。
+
+`expected` 只決定「哪個 policy 放在哪一端」，不改變上述不變量：
+
+| expected | production | canary |
+|---|---|---|
+| `block` | 固定機密資訊控制組，必須放行 | 受測 policy，必須攔截 |
+| `allow` | 受測 policy，必須放行 | 固定禁 hello 控制組，必須攔截 |
+
+因此，`expected=allow` 的 canary 仍會出現 `blocked`，這是控制組的預期結果，不是
+「allow policy 被攔」。這也是後續需要補上 `expected`／`tested_role` 審計欄位的原因。
 
 ## 4. Rails 類型與實作
 

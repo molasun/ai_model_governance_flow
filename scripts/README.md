@@ -72,7 +72,7 @@
 | 跑 Phase 1 四種結局 | 依 [`pipeline/40-phase1-full/VERIFICATION.md`](../pipeline/40-phase1-full/VERIFICATION.md) 的手動驗收卡逐項執行 |
 | 看 EvalHub job | `scripts/Pipeline/eval-job-status.sh` / `scripts/Pipeline/eval-watch-progress.sh` |
 | 跑 EvalHub 冒煙 | `scripts/Pipeline/eval-smoke.sh` |
-| 跑護欄 policy | `scripts/Pipeline/run-guardrail-policy.sh pipeline/85-phase3-guardrails/policies/<policy>.yaml` |
+| 跑護欄 policy | `MODEL_BASE_URL=<endpoint> scripts/Pipeline/run-guardrail-policy.sh pipeline/85-phase3-guardrails/policies/<policy>.yaml` |
 | 清理累積 run | `scripts/cleanup-runs.sh` |
 
 ## 建議執行順序（平台前置）
@@ -83,6 +83,9 @@ bash scripts/check-operators.sh
 
 # 2. MetalLB（Gateway 需要 LoadBalancer IP，故必須先做）
 bash scripts/install_metallb.sh
+
+# 2.5 RHCL operator 資源（Step 0.1 會自動處理；重裝／巡檢可先手動確認）
+bash scripts/patch-rhcl-operator.sh --check || bash scripts/patch-rhcl-operator.sh
 
 # 3. Connectivity Link + Gateway API
 bash scripts/install_gateway.sh
@@ -117,8 +120,11 @@ bash scripts/uninstall_model.sh --file models/simulated/opt-125m.yaml \
 
 **DSC 組件開關（optional 模組）**
 
-- registry / mlflow / evalhub 分別需要
-  `components.modelregistry` / `components.mlflowoperator` / `components.trustyai` 為 `Managed`。
+- registry / mlflow / evalhub 分別需要：
+  - RHOAI 3.5：`components.modelregistry` / `components.mlflowoperator` / `components.trustyai` 為 `Managed`
+  - RHOAI 3.6：registry 是 `components.aiHub`；mlflow／trustyai 路徑相同
+- `install_maas.sh`、`install_model_registry.sh` 與 cleanup 依 served DSC API version 分支；
+  也可用 `--dsc-profile rhoai-3.5|rhoai-3.6` 明確指定。
 - 本專案的 DSC 清單已開啟；若集群上是 `Removed`，模組會**明確失敗並印出指令**。
 - `--enable-dsc` 由腳本以**欄位級 merge patch** 開啟，不動兄弟欄位。
 - 原值寫入 ConfigMap `redhat-ods-applications/dsc-module-state`，格式為 `orig|owners`。
@@ -198,10 +204,11 @@ bash scripts/install_gateway.sh --dry-run
 bash scripts/install_gateway.sh --server https://api.x:6443 --token <tkn> --insecure
 ```
 
-- 階段：`0` 前置檢查 → `1` GatewayClass + Kuadrant → `2` Authorino Service 註解 → `3` patch Authorino TLS → `3b` CA bundle → `4` GatewayClass 確認 → `5` Gateway 資源（istio-proxy **2Gi**）→ `6` Gateway 驗證 + Route → `7` UWM → `8` 驗證。
+- 階段：`0` 前置檢查 → `0.1` RHCL operator 資源（自動呼叫 `patch-rhcl-operator.sh`）→ `1` GatewayClass + Kuadrant → `2` Authorino Service 註解 → `3` patch Authorino TLS → `3b` CA bundle → `4` GatewayClass 確認 → `5` Gateway 資源（istio-proxy **2Gi**）→ `6` Gateway 驗證 + Route → `7` UWM → `8` 驗證。
 
 **各步驟重點**
 
+- **Step 0.1**：自動呼叫 `patch-rhcl-operator.sh`，把 RHCL operator CPU limit 從 200m 調到 1 核；必須在 Kuadrant CR／Gateway 之前。`--dry-run` 會略過；RHCL 升級可能覆蓋 CSV，需用 `bash scripts/patch-rhcl-operator.sh --check` 巡檢。
 - **Step 1**：先確認 `GatewayClass openshift-default` 為 `Accepted`，再建 Kuadrant CR。若先建 CR，會卡在 `MissingDependency`，之後不會自行恢復；必要時腳本重啟 `rhcl-operator`。Pod 由 CSV／ReplicaSet 跨 namespace 反查，不用 `rhcl` 猜名稱。
 - **Step 3**：Authorino 已有其他 `certSecretRef` 時，視為使用者自帶 TLS，**跳過不覆蓋**，避免 cleanup 把對方設定清回 `enabled=false`。
 - **Step 3b**：設定 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` 指向 service-ca bundle；既有其他值不動，並加 `modified-by` 標記供 cleanup 還原。
@@ -213,27 +220,30 @@ bash scripts/install_gateway.sh --server https://api.x:6443 --token <tkn> --inse
 
 ## install_maas.sh
 
-部署 MaaS 平台前置：**PostgreSQL**（API Key 生命週期後端）+ **RHOAI 3.5 組件配置**
+部署 MaaS 平台前置：**PostgreSQL**（API Key 生命週期後端）+ **RHOAI 3.5／3.6 組件配置**
 （`aigateway.modelsAsAService`、Dashboard 開關、`HardwareProfile gpu`）。
 
 ```bash
 bash scripts/install_maas.sh
 POSTGRES_PASSWORD='MyS3cret!' bash scripts/install_maas.sh     # 覆寫預設密碼
 bash scripts/install_maas.sh --postgres-user maas --postgres-db maas
-bash scripts/install_maas.sh --upto 4                          # 僅 PostgreSQL（不含 RHOAI 配置）
+bash scripts/install_maas.sh --dsc-profile rhoai-3.6            # 明確指定 DSC 分支
+bash scripts/install_maas.sh --upto 4                           # 僅 PostgreSQL（不含 RHOAI 配置）
 bash scripts/install_maas.sh --dry-run
 bash scripts/install_maas.sh --server https://api.x:6443 --token <tkn> --insecure
 ```
 
 - 階段：`0` 前置檢查 → `1` Namespace → `2` Secrets → `3` PVC/Service/Deployment → `4` 等待 PG → `5` RHOAI 配置 → `6` 等待 MaaS 組件 → `7` 驗證。
+- DSC 分支由 served API version 自動判斷：v2 → `rhoai-3.5`、v3 → `rhoai-3.6`；亦可用 `--dsc-profile` 覆寫。
 
 **各步驟重點**
 
 - **Step 1 Namespace 歸屬**：`redhat-ai-gateway-infra` 常由 RHOAI 建立；已存在時沿用，不改 `managed-by`，只補 `gateway-access` 與 selector annotation；不存在才由本流程建立。
 - **PostgreSQL**：順序固定為 Namespace → Secrets → PVC → Service → Deployment，完成後用 `pg_isready` 驗證；預設密碼僅供 demo。
-- **Step 5 RHOAI 配置**：逐檔套用 DSCI → DSC → Dashboard → HardwareProfile，不用 `oc apply -k`，避免單點失敗造成整批中止；`aigateway.modelsAsAService` 必須生效，RHOAI 3.4 會明確提示位置不同。
-- **Dashboard 開關**：`OdhDashboardConfig` 可能晚 1–2 分鐘註冊；先等 120 秒，未出現只 WARN，DSC Ready 後再補套用，不阻擋 MaaS 主鏈路。
-- **Step 6 就緒**：等待 MaaS CRD 與 DSC Ready；若逾時，先查 `llamastackoperator` 是否已設 `Removed`。
+- **Step 5 RHOAI 配置**：逐檔套用 DSCI → 選定的 DSC profile → Dashboard → HardwareProfile，不用 `oc apply -k`，避免單點失敗造成整批中止；`aigateway.modelsAsAService` 必須生效，3.4 會明確提示位置不同。
+- **DSC 版本差異**：3.5 使用 `modelregistry`／`feastoperator`／`llamastackoperator`；3.6 使用 `aiHub`／`data.featureStore`，不再宣告 `llamastackoperator`。
+- **Dashboard 開關**：`OdhDashboardConfig` 可能晚 1–2 分鐘註冊；先等 120 秒，未出現只 WARN，DSC Ready 後再補套用，不阻擋 MaaS 主鏈路。3.6 的 `dashboard.maasPortal` 預設 `Removed`。
+- **Step 6 就緒**：以 `aigateway.modelsAsAService` + MaaS CRD + `maas-api` 為 MaaS Ready 判定；DSC 其他元件（如 `aipipelines`／`kserve`）未 Ready 只 WARN，不阻擋 MaaS 判定。若逾時，依 profile 查 3.5 `llamastackoperator` 或 3.6 的 `aigateway` 狀態。
 - **Step 7 驗證**：CRD 齊備、`maas-api` 的 `readyReplicas >= 1`、`configs.../default` Ready、`/maas-api/health` 回 200；只看 rollout 會漏掉 `0/0` 的假成功。
 - **健康檢查失敗分類**：`503 + 空 body` 查 Gateway wasm-shim；`503 + Router HTML` 查 Route；`000` 查 DNS/TLS；`401/403` 查政策層。
 - **歸屬治理**：新建資源帶 `managed-by`，欄位覆蓋帶 `modified-by`；其他流程管理的同名資源拒絕覆蓋；HardwareProfile 衝突只 WARN。
@@ -263,6 +273,7 @@ bash scripts/install_observe.sh --server https://api.x:6443 --token <tkn> --inse
 
 - **Step 0 前置**：`loki-operator` CSV `Succeeded`、`lokistacks.loki.grafana.com` CRD、`redhat-ods-monitoring` ns、default StorageClass 缺一即中止；COO／tempo／otel 只 WARN。
 - **`--with-dsci-monitoring`**：patch DSCI 的 `spec.monitoring`，會拉起 MonitoringStack／Thanos／Perses／tracing，成本最高；缺 COO／tempo／otel 直接中止。
+- **COO 1.5.7+ 寫入權限**：COO 對 PersesDashboard／PersesDatasource 改為兩層授權（`perses.dev` + 虛擬 group `authorization.observability.openshift.io`）；RHOAI KServe 或監控級聯建立 Perses 資源被拒時，需在 `redhat-ods-monitoring` 綁定 `persesdashboard-editor-role`／`persesdatasource-editor-role`，詳見 `platform-config/observability/README.md` 的「COO 1.5.7+：Perses 寫入權限」。
 - **`--with-telemetry`**：patch tenant 的 `spec.telemetry.enabled`，等 `TelemetryPolicy` 與 Istio `Telemetry` 出現。
 - **`--with-usage-logging`**：patch `configs.maas.opendatahub.io/default` 的 `spec.usageLogging`，等 EnvoyFilter、OTelCollector、Perses；**沒有這步 Loki 不會有資料**。
 - **`--with-limitador-redis`**：建立 Redis 並 patch Limitador，重啟前後比對 `DBSIZE`。

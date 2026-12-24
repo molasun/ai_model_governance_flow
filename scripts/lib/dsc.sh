@@ -25,6 +25,7 @@
 #   dsc_release_all <module>                      cleanup 用：釋放該模組持有的全部欄位
 #   dsc_reconcile_owned                           install_maas 用：重跑後重新斷言模組持有的值
 #   dsc_show                                      印出歸屬記錄與現值（驗證用）
+#   dsc_profile_resolve [profile]                 判斷或驗證 rhoai-3.5／rhoai-3.6
 #   內部：dsc_current / dsc_patch_json / dsc_state_lines / dsc_state_get /
 #         dsc_state_put / dsc_state_del
 
@@ -39,6 +40,45 @@ DSC_UNSET="__unset__"
 ENABLE_DSC="${ENABLE_DSC:-false}"
 DSC_QUEUE=()
 DSC_LAST_ACTION="noop"   # pending = dsc_enable 已排入 patch；noop = 已符合
+
+# dsc_profile_detect —— 依 DataScienceCluster CRD 的 served API version 判斷版本分支
+#   回傳：rhoai-3.6（v3）／rhoai-3.5（v2）；無法判斷回傳 1。
+dsc_profile_detect() {
+  local versions
+  versions="$(oc get crd datascienceclusters.datasciencecluster.opendatahub.io \
+    -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{"\n"}{end}' 2>/dev/null | tr '\n' ' ' || true)"
+  case " $versions " in
+    *" v3 "*) printf 'rhoai-3.6\n'; return 0 ;;
+    *" v2 "*) printf 'rhoai-3.5\n'; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# dsc_profile_resolve [profile] —— 驗證明確指定或自動判斷的 DSC profile
+#   回傳：0 = 成功並輸出 profile；2 = profile 值無效；1 = 無法判斷。
+dsc_profile_resolve() {
+  local profile="${1:-}"
+  if [ -z "$profile" ]; then
+    profile="$(dsc_profile_detect)" || return 1
+  fi
+  case "$profile" in
+    rhoai-3.5|rhoai-3.6) printf '%s\n' "$profile"; return 0 ;;
+    *) return 2 ;;
+  esac
+}
+
+# dsc_registry_component <profile> —— Model Registry 所在的 DSC 組件名稱
+dsc_registry_component() {
+  case "${1:-rhoai-3.5}" in
+    rhoai-3.6) printf 'aiHub\n' ;;
+    *)         printf 'modelregistry\n' ;;
+  esac
+}
+
+# dsc_registry_field <profile> —— Model Registry 的 DSC managementState 路徑
+dsc_registry_field() {
+  printf 'components.%s.managementState\n' "$(dsc_registry_component "${1:-rhoai-3.5}")"
+}
 
 # dsc_read_field <field> —— 讀單一欄位（field 例：components.kueue.managementState）
 #   rc=0 成功（欄位不存在 → 輸出空字串）；rc=1 查詢失敗（重試 1 次仍失敗）

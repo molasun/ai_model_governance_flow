@@ -764,7 +764,7 @@ maas_gateway_workloads() {
 #   歸屬判斷（與 gateway 模組同構）：modified-by annotation 顯式宣告「或」欄位值特徵兜底
 #     - DSC：spec.components.aigateway.modelsAsAService.managementState == Managed
 #     - OdhDashboardConfig：spec.dashboardConfig.modelAsService / externalModels == true
-#   還原值採 RHOAI 3.5 預設（MaaS 為選配功能，預設關閉）：
+#   還原值採 RHOAI 3.5／3.6 預設（MaaS 為選配功能，預設關閉）：
 #     aigateway 本身仍為 Managed，只是 modelsAsAService 回到 Removed（關閉 MaaS）
 #   其餘被 install 以「整份清單 merge」覆蓋的欄位（DSC 其他組件、Dashboard 的 genAiStudio /
 #   disable* 等）原值未記錄、亦不影響 MaaS 資源回收 → 不還原（見 cleanup_maas 的 WARN）。
@@ -1021,7 +1021,7 @@ cleanup_registry() {
   # DSC 開關最後才釋放：先讓 ModelRegistry CR 被 operator 收乾淨，再關組件
   #   （順序若顛倒，operator 先被移除 → CR 卡在 finalizer）
   #   仍有其他模組持有時只減 refcount，不會關閉組件
-  step "模組 registry：釋放 DSC 開關（components.modelregistry）"
+  step "模組 registry：釋放 DSC 開關（components.modelregistry／components.aiHub）"
   dsc_release_all registry || FAILED=$((FAILED+1))
 }
 

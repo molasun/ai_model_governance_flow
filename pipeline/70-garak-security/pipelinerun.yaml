@@ -59,7 +59,7 @@ spec:
     - name: max-asr
       value: "0.3"
     - name: timeout-minutes
-      value: "20"
+      value: "60"
     # 試跑：先讓 run 成功，確認證據落檔；要驗證「擋下來」再改成 true
     - name: security-required
       value: "false"

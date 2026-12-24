@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# install_maas.sh — 部署 MaaS 平台前置（PostgreSQL + RHOAI 3.5 MaaS 組件配置）
+# install_maas.sh — 部署 MaaS 平台前置（PostgreSQL + RHOAI 3.5／3.6 MaaS 組件配置）
 #
 # 目的：
-#   建立 PostgreSQL 與兩個 namespace 的連線 Secret，套用 RHOAI 3.5 的 MaaS 組件開關、
+#   建立 PostgreSQL 與兩個 namespace 的連線 Secret，套用 RHOAI 3.5／3.6 的 MaaS 組件開關、
 #   Dashboard 與 HardwareProfile，並驗證 MaaS CRD、maas-api 與對外健康端點。
 #
 # 架構重點：
@@ -15,6 +15,7 @@
 #   bash scripts/install_maas.sh
 #   POSTGRES_PASSWORD='MyS3cret!' bash scripts/install_maas.sh
 #   bash scripts/install_maas.sh --postgres-user maas --postgres-db maas
+#   bash scripts/install_maas.sh --dsc-profile rhoai-3.6
 #   bash scripts/install_maas.sh --upto 4
 #   bash scripts/install_maas.sh --dry-run
 #   bash scripts/install_maas.sh --server https://api.x:6443 --token <tkn> [--insecure]
@@ -23,6 +24,7 @@
 #   --postgres-user <name>        PostgreSQL 使用者；預設 maas。
 #   --postgres-password <value>   PostgreSQL 密碼；預設 password（生產必改）。
 #   --postgres-db <name>          PostgreSQL 資料庫；預設 maas。
+#   --dsc-profile <profile>       DSC manifest 分支：rhoai-3.5／rhoai-3.6；未指定時依 served API version 自動判斷。
 #   --upto <0-7>                  只執行到指定階段；預設 7。階段 7 驗證仍會執行。
 #   --dry-run                     只印出變更命令；仍會做認證與唯讀檢查。
 #   --server <url>                Kubernetes API server；優先於 OC_SERVER。
@@ -36,6 +38,7 @@
 #   POSTGRES_USER                 PostgreSQL 使用者；CLI 優先。
 #   POSTGRES_PASSWORD             PostgreSQL 密碼；CLI 優先。
 #   POSTGRES_DB                   PostgreSQL 資料庫；CLI 優先。
+#   DSC_PROFILE                   DSC 分支（rhoai-3.5／rhoai-3.6）；CLI 優先。
 #   POSTGRES_HOST                 PostgreSQL Service DNS；預設 postgres.<ns>.svc。
 #   POSTGRES_PORT                 PostgreSQL port；預設 5432。
 #   CLUSTER_DOMAIN                覆寫自動取得的叢集網域。
@@ -78,6 +81,7 @@ set -uo pipefail
 
 PC=""
 UPTO=7; DRY_RUN=false
+DSC_PROFILE="${DSC_PROFILE:-}"
 SERVER="${OC_SERVER:-}"; TOKEN="${OC_TOKEN:-}"; INSECURE=false
 POSTGRES_USER="${POSTGRES_USER:-maas}"
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-password}"
@@ -145,6 +149,12 @@ while [ $# -gt 0 ]; do
     --postgres-db)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--postgres-db 需要一個資料庫名稱"
       POSTGRES_DB="$2"; shift 2 ;;
+    --dsc-profile)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--dsc-profile 需要 rhoai-3.5 或 rhoai-3.6"
+      case "$2" in
+        rhoai-3.5|rhoai-3.6) DSC_PROFILE="$2"; shift 2 ;;
+        *) die "--dsc-profile 只接受 rhoai-3.5 或 rhoai-3.6（目前：$2）" ;;
+      esac ;;
     --upto)
       [ $# -ge 2 ] || die "--upto 需要一個階段編號（0-7）"
       UPTO="$2"; shift 2 ;;
@@ -328,6 +338,16 @@ maas_api_ready() {
   [ -n "$ready" ] && [ "$ready" -ge 1 ] 2>/dev/null
 }
 
+# MaaS 核心就緒：只看 MaaS 自己的契約，不被其他 DSC 元件（aipipelines／kserve 等）拖累
+#   1) aigateway.modelsAsAService 已宣告 Managed
+#   2) MaaSModelRef CRD 已註冊
+#   3) maas-api Deployment 有 ready replica
+maas_ready() {
+  [ "$(oc get dsc default-dsc -o jsonpath='{.spec.components.aigateway.modelsAsAService.managementState}' 2>/dev/null)" = "Managed" ] || return 1
+  oc get crd maasmodelrefs.maas.opendatahub.io >/dev/null 2>&1 || return 1
+  maas_api_ready
+}
+
 # 對外端點探測：同時取得 HTTP 狀態碼與 body
 #   空 body 與 HTML 頁面代表完全不同的故障，只看「回應：空」無從判斷：
 #   HEALTH_CODE=000 → curl 完全連不上（DNS／TLS／proxy／逾時）
@@ -352,7 +372,7 @@ step "Step 0：前置檢查與參數"
 if operator_ready rhods-operator; then
   pass "rhods-operator 已就緒（CSV Succeeded）"
 else
-  warn "rhods-operator 未就緒（MaaS 需 RHOAI 3.5；診斷資訊見上方）"
+  warn "rhods-operator 未就緒（MaaS 需 RHOAI 3.5／3.6；診斷資訊見上方）"
 fi
 oc get ns "$POSTGRES_NS" >/dev/null 2>&1 \
   && pass "命名空間 $POSTGRES_NS 存在" || die "找不到 $POSTGRES_NS（RHOAI 未安裝完成？）"
@@ -463,7 +483,18 @@ fi
 
 # ============ Step 5：RHOAI 配置（02-rhoai）============
 if skip_stage 5; then info "略過 Step 5（--upto $UPTO）"; else
-step "Step 5：RHOAI 3.5 配置（DSC 組件開關 / Dashboard / HardwareProfile）"
+_profile="$(dsc_profile_resolve "$DSC_PROFILE")"; _profile_rc=$?
+if [ "$_profile_rc" -ne 0 ]; then
+  if [ "$_profile_rc" -eq 2 ]; then
+    die "DSC_PROFILE 無效：${DSC_PROFILE}（只接受 rhoai-3.5 或 rhoai-3.6）"
+  fi
+  die "無法判斷 DataScienceCluster API version；請用 --dsc-profile rhoai-3.5|rhoai-3.6 明確指定"
+fi
+DSC_PROFILE="$_profile"
+DSC_MANIFEST="$PC/02-rhoai/dsc/$DSC_PROFILE/datasciencecluster.yaml"
+[ -f "$DSC_MANIFEST" ] || die "找不到 DSC manifest：$DSC_MANIFEST"
+DSC_RELEASE="${DSC_PROFILE#rhoai-}"
+step "Step 5：RHOAI $DSC_RELEASE 配置（DSC $DSC_PROFILE / Dashboard / HardwareProfile）"
 # 歸屬預檢（逐檔套用）：
 #   DSC / DSCInitialization / OdhDashboardConfig → 配置覆蓋，不刪除；其中 DSC 與 Dashboard
 #     由 manifest 內的 governance.modelops/modified-by annotation 宣告歸屬，
@@ -480,7 +511,7 @@ fi
 #    前面已套用的資源不會回滾，只留下「DSC 已建立、Stage 卻失敗」的半成品且無法定位來源檔。
 #    逐檔套用可精準定位，並讓「選用的 Dashboard 開關」缺席時不阻擋 MaaS 主流程。
 run oc apply -f "$PC/02-rhoai/dscinitialization.yaml" || die "套用 DSCInitialization 失敗"
-run oc apply -f "$PC/02-rhoai/datasciencecluster.yaml"  || die "套用 DataScienceCluster 失敗"
+run oc apply -f "$DSC_MANIFEST" || die "套用 DataScienceCluster 失敗（profile=$DSC_PROFILE）"
 
 # ⚠️ 上面是「整份清單」覆蓋：檔案裡宣告的組件值（如 kueue/trainer=Removed）會被寫回去，
 #    可能把 optional 模組以欄位級 patch 開啟的組件打回原值（模組因此失去功能）。
@@ -515,14 +546,14 @@ else
 fi
 
 run oc apply -f "$PC/02-rhoai/hardwareprofile.yaml" || die "套用 HardwareProfile 失敗"
-# 3.5 相容性檢查：aigateway 組件寫得進去才算 3.5（3.4 的 MaaS 開關在 kserve.modelsAsService）
+# 3.5／3.6 相容性檢查：aigateway 組件寫得進去才算支援版本（3.4 的 MaaS 開關在 kserve.modelsAsService）
 if [ "$DRY_RUN" = false ]; then
   gw="$(oc get dsc default-dsc -o jsonpath='{.spec.components.aigateway.modelsAsAService.managementState}' 2>/dev/null)"
   if [ "$gw" = "Managed" ]; then
-    pass "aigateway.modelsAsAService = Managed（RHOAI 3.5 MaaS 核心已開啟）"
+    pass "aigateway.modelsAsAService = Managed（RHOAI $DSC_RELEASE MaaS 核心已開啟）"
   else
-    fail "aigateway.modelsAsAService 未生效（值=${gw:-空}）"
-    info "若叢集為 RHOAI 3.4：MaaS 開關位置不同（kserve.modelsAsService），本流程僅支援 3.5"
+    fail "aigateway.modelsAsAService 未生效（值=${gw:-空}，profile=$DSC_PROFILE）"
+    info "若叢集為 RHOAI 3.4：MaaS 開關位置不同（kserve.modelsAsService），本流程僅支援 3.5／3.6"
     FAILED=$((FAILED+1))
   fi
 fi
@@ -537,14 +568,28 @@ if wait_until "MaaS CRD（maasmodelrefs.maas.opendatahub.io）已註冊" 600 \
   pass "MaaS CRD 已註冊（aigateway/modelsAsAService 組件安裝完成）"
 else
   fail "MaaS CRD 未在時限內註冊"; FAILED=$((FAILED+1))
-  info "常見原因：DSC 的 llamastackoperator 未設 Removed（會阻塞 ogx/aigateway 整批安裝，"
-  info "         詳見 02-rhoai/datasciencecluster.yaml 檔頭說明）"
-  info "排查：oc get dsc default-dsc -o yaml | grep -A2 llamastack"
+  case "$DSC_PROFILE" in
+    rhoai-3.5)
+      info "常見原因：DSC 的 llamastackoperator 未設 Removed（會阻塞 ogx/aigateway 整批安裝）"
+      info "         詳見 02-rhoai/dsc/rhoai-3.5/datasciencecluster.yaml 檔頭說明"
+      info "排查：oc get dsc default-dsc -o yaml | grep -A2 llamastack" ;;
+    rhoai-3.6)
+      info "3.6 常見原因：aigateway.modelsAsAService 未生效、aiHub／OdhDashboardConfig API 不符"
+      info "排查：oc get dsc default-dsc -o yaml | grep -A12 'aigateway:'"
+      info "      oc api-resources | grep -Ei 'datasciencecluster|odhdashboard'" ;;
+    *)
+      info "排查：oc get dsc default-dsc -o yaml | grep -A12 'aigateway:'" ;;
+  esac
 fi
-if wait_until "DataScienceCluster Ready" 300 dsc_ready; then
-  pass "DataScienceCluster Ready"
+if wait_until "MaaS 組件 Ready（MaaS CRD + maas-api）" 300 maas_ready; then
+  pass "MaaS 組件 Ready（aigateway.modelsAsAService + maas-api）"
 else
-  warn "DSC 尚未 Ready（組件陸續就緒中，可稍後重跑驗證）"; FAILED=$((FAILED+1))
+  warn "MaaS 組件尚未 Ready（MaaS CRD 或 maas-api 未就緒）"; FAILED=$((FAILED+1))
+fi
+if ! dsc_ready; then
+  warn "DataScienceCluster 整體尚未 Ready（可能是 aipipelines／kserve 等非 MaaS 元件）"
+  info "MaaS 判定以 aigateway.modelsAsAService + MaaS CRD + maas-api 為準；其他元件請另行排查"
+  info "排查：oc get dsc default-dsc -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{\"\\n\"}{end}'"
 fi
 
 # Step 5 因 CRD 未註冊而跳過的 Dashboard 開關：DSC Ready 後補套用（不再算失敗）
@@ -578,6 +623,7 @@ if [ "$DRY_RUN" = false ]; then
   printf '%-40s %s\n' "Service postgres" "$(oc get svc postgres -n "$POSTGRES_NS" -o jsonpath='{.spec.clusterIP}' 2>/dev/null || echo '-')"
   printf '%-40s %s\n' "Deployment postgres ready" "$(oc get deploy postgres -n "$POSTGRES_NS" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)/1"
   echo ""
+  printf '%-40s %s\n' "DSC schema profile" "${DSC_PROFILE:-auto}"
   printf '%-40s %s\n' "DSC aigateway.modelsAsAService" "$(oc get dsc default-dsc -o jsonpath='{.spec.components.aigateway.modelsAsAService.managementState}' 2>/dev/null || echo '-')"
   printf '%-40s %s\n' "MaaS CRD maasmodelrefs" "$(crd_exists maasmodelrefs.maas.opendatahub.io && echo Exists || echo Missing)"
   printf '%-40s %s\n' "DataScienceCluster Ready" "$(dsc_ready && echo True || echo '-')"
@@ -638,13 +684,13 @@ if [ "$DRY_RUN" = false ]; then
   # 4) 對外端點健康檢查（經 Gateway 打到 maas-api，驗證 Gateway→Service 全鏈路）
   #    先重試幾次：Route/Gateway 剛就緒、wasm 剛載入時會有數十秒的 503 空窗
   #
-  #    ⚠️ --upto <6 時 Step 6（等 DSC Ready）被略過，但本段驗證照樣會跑：
+  #    ⚠️ --upto <6 時 Step 6（等 MaaS 組件 Ready）被略過，但本段驗證照樣會跑：
   #       此時 operator 仍在 reconcile（元件重啟 → 連線被重置 000／無健康 upstream 503 空 body），
-  #       直接探測會把「暫時性重啟」誤判成 wasm fail closed。先等 Ready 再探測。
-  if [ "$DRY_RUN" = false ] && ! dsc_ready; then
-    warn "DataScienceCluster 尚未 Ready（若用 --upto <6，Step 6 的等待已被略過）→ 端點可能暫時不可用"
-    if ! wait_until "DataScienceCluster Ready（端點驗證前）" 180 dsc_ready; then
-      warn "DSC 仍未 Ready → 端點驗證結果僅供參考（元件的 503/000 可能是重啟中的暫時現象）"
+  #       直接探測會把「暫時性重啟」誤判成 wasm fail closed。先等 MaaS 組件 Ready 再探測。
+  if [ "$DRY_RUN" = false ] && ! maas_ready; then
+    warn "MaaS 組件尚未 Ready（若用 --upto <6，Step 6 的等待已被略過）→ 端點可能暫時不可用"
+    if ! wait_until "MaaS 組件 Ready（端點驗證前）" 180 maas_ready; then
+      warn "MaaS 組件仍未 Ready → 端點驗證結果僅供參考（元件的 503/000 可能是重啟中的暫時現象）"
     fi
   fi
   if [ -z "$CLUSTER_DOMAIN" ]; then

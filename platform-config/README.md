@@ -10,16 +10,23 @@
 | 順序 | 模組（本目錄） | 腳本（`scripts/`） | 說明 |
 |------|--------------|-------------------|------|
 | **1** | `metallb/` | `scripts/install_metallb.sh` | MetalLB CR + IP 位址池（LoadBalancer IP 來源） |
+| **1.5** | gateway 前置 | `scripts/patch-rhcl-operator.sh` | RHCL operator CPU limit 200m→1 核；`install_gateway.sh` Step 0.1 會自動呼叫，重裝／巡檢可先手動確認 |
 | **2** | `gateway/` | `scripts/install_gateway.sh` | Connectivity Link（Kuadrant/Authorino）+ Gateway API |
 | — | `uwm/` | 併入 `scripts/install_gateway.sh` 的 Step 7 | User Workload Monitoring |
-| **3** | `maas/` | `scripts/install_maas.sh` | MaaS 平台：PostgreSQL + RHOAI 3.5 組件配置（aigateway.modelsAsAService） |
+| **3** | `maas/` | `scripts/install_maas.sh` | MaaS 平台：PostgreSQL + RHOAI 3.5／3.6 組件配置（aigateway.modelsAsAService） |
 | — | `observability/` | `scripts/install_observe.sh` | Phase 7 選配：LokiStack（usage logging）+ Limitador Redis（**Operator 需手動先裝**） |
 
 ```bash
 bash scripts/install_metallb.sh     # 1. MetalLB（Gateway 需 LoadBalancer IP）
+bash scripts/patch-rhcl-operator.sh # 1.5 RHCL operator CPU limit（install_gateway Step 0.1 也會自動做）
 bash scripts/install_gateway.sh     # 2. Connectivity Link + Gateway
 bash scripts/install_maas.sh        # 3. MaaS 前置（PostgreSQL）
 ```
+
+> ⚠️ **RHCL operator 資源**：預設 CPU limit 200m 會讓 `/readyz` 週期性超時、AuthPolicy 無法 reconcile，
+> 新模型對外會出現 `503 wasm_fail_stream`。`install_gateway.sh` 的 Step 0.1 已自動呼叫
+> `patch-rhcl-operator.sh`；`check-operators.sh` 也會在 RHCL 存在時檢查。
+> 重裝前可先跑 `bash scripts/patch-rhcl-operator.sh --check`，或直接執行 `bash scripts/patch-rhcl-operator.sh`。
 
 > 所有可執行腳本統一放在專案根的 `scripts/`；**本目錄只保留 kustomize 資源（YAML）**。
 > 腳本以自身位置推導 `platform-config/` 路徑，因此從任何工作目錄執行皆可。
@@ -50,9 +57,11 @@ platform-config/
 │   │   ├── pvc-postgres.yaml
 │   │   ├── service-postgres.yaml
 │   │   └── deployment-postgres.yaml
-│   └── 02-rhoai/                     # RHOAI 3.5 組件配置（MaaS 核心）
+│   └── 02-rhoai/                     # RHOAI 3.5／3.6 組件配置（MaaS 核心）
 │       ├── dscinitialization.yaml    # DSCI（monitoring Managed，刻意省略 metrics/traces）
-│       ├── datasciencecluster.yaml   # DSC：aigateway.modelsAsAService=Managed 等
+│       ├── dsc/
+│       │   ├── rhoai-3.5/datasciencecluster.yaml  # DSC v2：modelregistry／feastoperator
+│       │   └── rhoai-3.6/datasciencecluster.yaml  # DSC v3：aiHub／data.featureStore
 │       ├── odh-dashboard-config.yaml # Dashboard 開關（modelAsService/genAiStudio）
 │       └── hardwareprofile.yaml      # gpu profile（本專案新建，帶 managed-by label）
 └── observability/                    # Phase 7 選配：觀測性（詳見該目錄 README）
@@ -141,25 +150,37 @@ node IP 10.10.10.10 / .11 / .12 / .20 / .21 / .22
 
 ## maas 階段與依賴
 
-MaaS 平台前置：**PostgreSQL**（API Key 生命週期後端）+ **RHOAI 3.5 組件配置**（MaaS 核心）。
+MaaS 平台前置：**PostgreSQL**（API Key 生命週期後端）+ **RHOAI 3.5／3.6 組件配置**（MaaS 核心）。
 
 | 階段 | 內容 | 前置條件 | 完成判據 |
 |------|------|----------|----------|
-| **01-postgresql** | `Namespace redhat-ai-gateway-infra` + `postgres-creds` + 2×`maas-db-config` + PVC/Service/Deployment | RHOAI 3.5（`redhat-ods-applications` 存在） | PostgreSQL Pod Running + `pg_isready` 通過 |
+| **01-postgresql** | `Namespace redhat-ai-gateway-infra` + `postgres-creds` + 2×`maas-db-config` + PVC/Service/Deployment | RHOAI 3.5／3.6（`redhat-ods-applications` 存在） | PostgreSQL Pod Running + `pg_isready` 通過 |
 | **02-rhoai** | DSC 組件開關（`aigateway.modelsAsAService=Managed`）+ DSCI + Dashboard 開關 + `HardwareProfile gpu` | 01 完成（MaaS API 啟動需連 PostgreSQL） | MaaS CRD 齊備 + `maas-api` 就緒 + `configs/default` Ready + `GET /maas-api/health` → `healthy`（`install_maas.sh` Step 7 驗證） |
 
-### 02-rhoai 兩個關鍵坑（來自 guide 實測）
+### 02-rhoai 五個關鍵坑（來自 guide 實測）
 
-1. **`llamastackoperator` 必須顯式 `Removed`**：保持 Managed 會讓 operator 拒絕 ogx 模組，
-   導致 runlevel 32 整批組件安裝中止——aigateway/mlflowoperator 的 CRD 永遠不會註冊，
-   maas-api 不部署（即使 modelsAsService 顯示 Managed）。ogx 與 llamastack 互斥（3.5 以 ogx 取代）。
-2. **MaaS 開關位置隨版本而異**：3.5 在 `aigateway.modelsAsAService`（本清單）；
-   3.4 在 `kserve.modelsAsService`——不可混用。install_maas.sh Step 5 會驗證此欄位，
+1. **DSC 版本分支**：`install_maas.sh` 依 served API version 選 `dsc/rhoai-3.5`
+   （v2）或 `dsc/rhoai-3.6`（v3）；未指定時自動判斷，也可以用 `--dsc-profile` 指定。
+   3.5 的 `modelregistry`／`feastoperator` 在 3.6 改為 `aiHub`／`data.featureStore`。
+2. **`llamastackoperator`（僅 3.5）必須顯式 `Removed`**：保持 Managed 會讓 operator 拒絕 ogx 模組，
+   導致整批組件安裝中止——aigateway/mlflowoperator 的 CRD 不會註冊，maas-api 不部署。
+   3.6 不再宣告這個欄位。
+3. **MaaS 開關位置**：3.5／3.6 都在 `aigateway.modelsAsAService`；3.4 在
+   `kserve.modelsAsService`——不可混用。`install_maas.sh` Step 5 會驗證此欄位，
    3.4 叢集會明確 FAIL 並提示版本差異。
-3. **`OdhDashboardConfig` 可能「晚到」**：該 CRD 由 rhods-operator 的 dashboard 元件提供，實測在
+4. **`OdhDashboardConfig` 可能「晚到」**：該 CRD 由 rhods-operator 的 dashboard 元件提供，實測在
    DSC 建立後約 1–2 分鐘才註冊——此時 `opendatahub.io/v1alpha` 尚未 served，`oc apply -k` 會以
    `no matches for kind` 整批中止。它只影響 Dashboard 的 MaaS 頁面/頁籤，不影響 MaaS API 與 CRD →
    Step 5 會等 120 秒、仍缺席則跳過，並在 Step 6（DSC Ready 後）自動補套用。
+5. **3.6 Dashboard portal**：`dashboard.maasPortal` 預設 `Removed`；需要 MaaS Portal UI 時改
+   `Managed`（3.6 的 `dashboard.standard` 仍為 `Managed`）。
+6. **3.6 非 MaaS 元件可能讓 DSC 整體 NotReady**：例如 `aipipelines`（等待 DSPO／Argo／monitoring）
+   或 `kserve`（PersesDashboard 被 COO 1.5.7+ 的兩層授權擋下：需在 `redhat-ods-monitoring`
+   將 `persesdashboard-editor-role` 綁給 `kserve-module-controller-manager`，詳見
+   [`observability/README.md`](observability/README.md) 的「COO 1.5.7+：Perses 寫入權限」）。
+   `install_maas.sh` 的 MaaS 判定只看 `aigateway.modelsAsAService`、MaaS CRD 與 `maas-api`；
+   其他元件未 Ready 會 WARN，不阻擋 MaaS 判定。3.6 profile 預設把 `aipipelines` 設為 `Removed`
+   （本專案用 Tekton）；需要 Kubeflow AI Pipelines 時再改 `Managed` 並補齊 DSPO／Argo／monitoring。
 
 ### maas 的歸屬治理（與 cleanup 體系的關係）
 
@@ -294,7 +315,7 @@ allowedRoutes:
 | 目錄 | 元件 | 依賴 | 主要產出 |
 |---|---|---|---|
 | `module/00-minio` | MinIO（S3 底座） | — | `minio-svc.minio-dev:9000`、bucket `mlflow`、console Route |
-| `module/01-model-registry` | Model Registry + 獨立 PG | RHOAI `modelregistry: Managed` | `user-registry`（Service 8443 + Route 443） |
+| `module/01-model-registry` | Model Registry + 獨立 PG | RHOAI `modelregistry: Managed`（3.5）／`aiHub: Managed`（3.6） | `user-registry`（Service 8443 + Route 443） |
 | `module/02-mlflow` | MLflow | **00-minio（bucket 必須已存在）** | MLflow Tracking URL（`status.url`） |
 | `module/03-evalhub` | EvalHub + 獨立 PG | RHOAI `trustyai: Managed`（提供 EvalHub CRD） | EvalHub API Route |
 

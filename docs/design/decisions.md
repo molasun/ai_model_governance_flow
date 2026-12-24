@@ -36,7 +36,7 @@
 | Authorino 只 patch 不 apply | merge-patch 片段 | apply 完整 Service 會覆蓋 operator 的 `spec.ports` / `selector` |
 | UWM | `enableUserWorkload: true`，**已存在即跳過** | 集群層設定，覆蓋會踩到別人的欄位；未啟用時 MaaS 狀態 Degraded |
 
-### 2.3 MaaS（PostgreSQL + RHOAI 3.5 開關）
+### 2.3 MaaS（PostgreSQL + RHOAI 3.5／3.6 開關）
 
 | 主題 | 決策 | 理由 |
 |------|------|----------------|
@@ -46,8 +46,9 @@
 | PVC 不寫 `storageClassName` | 跟集群 default SC | 換集群可複用 |
 | PG 與 MaaS API 不同 ns | PG 在 `redhat-ods-applications`，API 在 `redhat-ai-gateway-infra` | 連線須用完整 DNS：`postgres.redhat-ods-applications.svc:5432` |
 | **同名 Secret 兩份** | `maas-db-config` 同時存在兩個 ns（檔名 `-ods` / `-gateway` 區分） | MaaS controller 依「固定名稱」查找，**不可改名** |
-| **`llamastackoperator` 必須顯式 `Removed`** | 同時 `ogx: Managed` | 保持 Managed 會讓 operator 拒絕 ogx 模組 → 整批中止 → aigateway/mlflowoperator 的 CRD 永不會註冊、maas-api 不部署（即使 modelsAsService 顯示 Managed）。**ogx 與 llamastack 互斥** |
-| 版本差異 3.4 vs 3.5 | 3.5＝`aigateway.modelsAsAService`；3.4＝`kserve.modelsAsService` | 不可混用；3.4 集群腳本明確 FAIL 並提示 |
+| **DSC 版本分支** | 3.5 ＝ `datasciencecluster.opendatahub.io/v2`（`dsc/rhoai-3.5`）；3.6 ＝ `v3`（`dsc/rhoai-3.6`） | served API version 自動判斷；3.6 的 `modelregistry`→`aiHub`、`feastoperator`→`data.featureStore` |
+| **`llamastackoperator`（3.5）必須顯式 `Removed`** | 同時 `ogx: Managed` | 保持 Managed 會讓 operator 拒絕 ogx 模組 → 整批中止 → aigateway/mlflowoperator 的 CRD 永不會註冊、maas-api 不部署。3.6 v3 不再宣告此欄位 |
+| 版本差異 3.4 vs 3.5／3.6 | 3.5／3.6＝`aigateway.modelsAsAService`；3.4＝`kserve.modelsAsService` | 不可混用；3.4 集群腳本明確 FAIL 並提示 |
 | OdhDashboardConfig | 不用 `apply -k`，逐檔套用 + 等 120 秒，缺席則 WARN 跳過、DSC Ready 後補套用 | CRD 由 rhods-operator 在 DSC 建立後約 1–2 分鐘才註冊，`-k` 會以 `no matches for kind` **整批中止**，留下半成品 |
 | DSCI 刻意省略 `monitoring.metrics/traces` | 只留 `managementState: Managed` | 填了會觸發 cascade（MonitoringStack / ThanosQuerier / Perses / tracing），需要 COO / tempo / otel 先就緒 |
 | HardwareProfile `gpu` | 本專案新建（RHOAI 不會自建） | 因 `apply -k` 無法逐檔跳過，同名他人資源只能 WARN 後覆蓋 |

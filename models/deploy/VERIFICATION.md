@@ -2,6 +2,7 @@
 
 > 適用：在 **GPU 叢集**用 KServe 部署一個自定義模型，並證明它「真的可用」且「能被其他叢集呼叫」。
 > 對應示例：[`examples/qwen2-5-3b-instruct/`](examples/qwen2-5-3b-instruct/)
+> CPU 模擬器（無 GPU）的部署與驗證見 [`examples/simulator/README.md`](examples/simulator/README.md)。
 > 最後校準：2026-11-30（GPU 集群 `vdbjx`，含實測基線）
 >
 > **驗證腳本**：通用工具 `scripts/verify-model-endpoint.sh`、`scripts/gpu-cluster-precheck.sh`

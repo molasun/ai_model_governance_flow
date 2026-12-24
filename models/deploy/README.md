@@ -1,7 +1,8 @@
 # `models/deploy/` —— 在 OpenShift AI 上部署自定義模型的範例
 
 這個目錄放**模型部署範例**（不是治理流水線的一部分）。
-用途：當你需要一個「真的會說話」的模型（跑 demo、驗證護欄、當評測對端）時，照這裡的範例部署。
+用途：當你需要一個「真的會說話」的模型（跑 demo、驗證護欄、當評測對端）時，照這裡的範例部署；
+沒有 GPU 時可先用 CPU 模擬器驗證 MaaS 鏈路。
 
 > 治理流水線（`pipeline/`）負責「能不能上線」的判定；這裡只負責「把模型跑起來」。
 > 兩者刻意分開：換模型不該改流水線，換流程也不該重裝模型。
@@ -19,6 +20,11 @@ models/deploy/
 ├── VERIFICATION.md                    # 驗證手冊（照做即可，含負向用例與故障對照）
 ├── README.md                          # 本檔
 └── examples/
+    ├── simulator/                     # CPU 模擬器（llm-d-inference-sim，無 GPU）
+    │   ├── README.md
+    │   ├── namespace.yaml             # llm namespace + gateway-access 標籤
+    │   ├── kustomization.yaml         # apply -k 入口
+    │   └── llm/                       # LLMInferenceService
     └── qwen2-5-3b-instruct/
         ├── 01-servingruntime.yaml     # vLLM 執行時（GPU）
         ├── 02-inferenceservice.yaml   # 模型本體（KServe）
@@ -33,6 +39,23 @@ models/deploy/
 
 完整操作步驟（前置 → 部署 → 正向三層 → **負向驗證** → 跨叢集 → 故障對照）見
 [`VERIFICATION.md`](VERIFICATION.md)。下面是 60 秒摘要。
+
+## CPU 模擬器（無 GPU）
+
+沒有 GPU 時，用 `examples/simulator/` 部署 `llm-d-inference-sim`
+（只有模型本體；隨機回應，不可用於品質評估）：
+
+```bash
+oc apply -f models/deploy/examples/simulator/namespace.yaml
+oc apply -k models/deploy/examples/simulator
+oc get llminferenceservice opt-125m-sim -n llm
+```
+
+完整說明（部署、驗證、清理）見
+[`examples/simulator/README.md`](examples/simulator/README.md)。
+
+> 此範例只負責 model deployment；MaaS 的 `MaaSModelRef` / `MaaSAuthPolicy` /
+> `MaaSSubscription` 由註冊腳本另外建立。
 
 ## 60 秒跑完
 

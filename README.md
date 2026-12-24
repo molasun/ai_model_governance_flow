@@ -1,6 +1,6 @@
 # AI Model Governance Flow
 
-基於 **Red Hat OpenShift AI 3.5**（on **OpenShift Container Platform 4.22**）的 LLM 模型治理部署流水線（客制化建置）。
+基於 **Red Hat OpenShift AI 3.5／3.6**（on **OpenShift Container Platform 4.22**）的 LLM 模型治理部署流水線（客制化建置）。
 以 `jhurlocker/ModelOps` 的 `model_onboarding_pipeline` 為參考藍本，充分利用 OpenShift AI 3.x 原生能力（Model Registry / KServe vLLM / EvalHub / MaaS API），重新設計為可生產化的治理流程。
 
 ## 核心目標
@@ -109,6 +109,8 @@ bash scripts/check-operators.sh
 
 # 2. 平台底座（順序不可顛倒）
 bash scripts/install_metallb.sh
+# RHCL operator 預設 CPU 200m 需調整；install_gateway Step 0.1 會自動處理
+bash scripts/patch-rhcl-operator.sh --check || bash scripts/patch-rhcl-operator.sh
 bash scripts/install_gateway.sh
 bash scripts/install_maas.sh
 

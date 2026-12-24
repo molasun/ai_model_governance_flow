@@ -1,4 +1,4 @@
-# DSCInitialization —— RHOAI 基礎初始化設定（OCP 4.22 + RHOAI 3.5）
+# DSCInitialization —— RHOAI 基礎初始化設定（OCP 4.22 + RHOAI 3.5／3.6）
 #
 # 治理說明：default-dsci 由 RHOAI operator 建立與管理，本檔為「配置覆蓋」（merge 語義，
 #           不刪除既有未列欄位）。**刻意不加 managed-by label**——此資源屬叢集核心配置，

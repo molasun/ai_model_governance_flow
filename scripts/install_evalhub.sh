@@ -6,7 +6,7 @@
 #   治理流水線的 benchmark / 安全掃描步驟依賴此模組；未安裝時應跳過該步驟。
 #
 # 前置：
-#   RHOAI 3.5 已安裝，且 DataScienceCluster 的 trustyai 為 Managed（提供 EvalHub CRD）。
+#   RHOAI 3.5／3.6 已安裝，且 DataScienceCluster 的 trustyai 為 Managed（提供 EvalHub CRD）。
 #   若為 Removed：加 --enable-dsc 由本腳本開啟；不加則失敗並提示指令。
 #
 # 使用方式：
