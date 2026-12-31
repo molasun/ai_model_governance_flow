@@ -10,7 +10,7 @@
 #   bash scripts/maas-key.sh create --name demo-key --subscription <name>
 #   bash scripts/maas-key.sh list
 #   bash scripts/maas-key.sh revoke --id <key-id>
-#   bash scripts/maas-key.sh test --model opt-125m-sim --key sk-oai-...
+#   bash scripts/maas-key.sh test --model opt-125m-sim --key <key>
 #   bash scripts/maas-key.sh test-unauth --model opt-125m-sim
 #   bash scripts/maas-key.sh --help
 #

@@ -1,0 +1,50 @@
+{
+  "apiVersion": "nvidia.com/v1alpha1",
+  "kind": "NVIDIADriver",
+  "metadata": {
+    "name": "gpu-driver"
+  },
+  "spec": {
+    "driverType": "gpu",
+    "repository": "nvcr.io/nvidia",
+    "image": "driver",
+    "version": "595.112.07",
+    "nodeSelector": {},
+    "manager": {},
+    "upgradePolicy": {
+      "autoUpgrade": true,
+      "drain": {
+        "deleteEmptyDir": false,
+        "enable": false,
+        "force": false,
+        "timeoutSeconds": 300
+      },
+      "maxParallelUpgrades": 1,
+      "maxUnavailable": "25%",
+      "podDeletion": {
+        "deleteEmptyDir": false,
+        "force": false,
+        "timeoutSeconds": 300
+      },
+      "waitForCompletion": {
+        "timeoutSeconds": 0
+      }
+    },
+    "repoConfig": {
+      "name": ""
+    },
+    "certConfig": {
+      "name": ""
+    },
+    "licensingConfig": {
+      "nlsEnabled": true,
+      "secretName": ""
+    },
+    "virtualTopologyConfig": {
+      "name": ""
+    },
+    "kernelModuleConfig": {
+      "name": ""
+    }
+  }
+}

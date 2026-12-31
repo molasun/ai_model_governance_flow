@@ -621,14 +621,16 @@ printf '  %-24s %s\n' "對外位址" "${model_url:-（尚未取得，稍後重�
 echo ""
 echo "取得使用者 API key（MaaS 簽發、綁訂閱；與上游 provider token 無關）："
 echo "  bash scripts/maas-key.sh create --name $M_NAME-$(date +%m%d) \\"
-echo "    --subscription $P_MODEL-$P_TIER --expires-in 30d --env-file .env.local"
+echo "    --subscription $P_MODEL-$P_TIER"
+echo "  # 回應會印出 sk-oai-...（只顯示一次），再執行："
+echo "  bash scripts/maas-key.sh test --model $M_NAME --namespace $M_NS --key sk-oai-..."
 echo "  # 詳細 API 說明見 docs/maas-api.md"
 echo ""
-echo "發一次請求（先確認 \$MAAS_API_KEY）："
+echo "發一次請求（將 sk-oai-... 換成建立的 key）："
 cat <<EOF
   MODEL_URL="${model_url}"
   curl -sk "\$MODEL_URL/v1/chat/completions" \\
-    -H "Authorization: Bearer \$MAAS_API_KEY" -H "Content-Type: application/json" \\
+    -H "Authorization: Bearer sk-oai-..." -H "Content-Type: application/json" \\
     -d '{"model":"${model_id}","messages":[{"role":"user","content":"ping"}],"max_tokens":8}'
 EOF
 echo ""

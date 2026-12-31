@@ -1,0 +1,34 @@
+# 測試用小規格 Pod；replicas 預設 0，由驗證步驟手動 scale
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: small
+  namespace: dra-sample
+  labels:
+    app: small
+    app.kubernetes.io/part-of: ai-model-governance-flow
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: small
+  template:
+    metadata:
+      labels:
+        app: small
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: c
+          image: ubuntu:22.04
+          command: ["bash", "-c", "nvidia-smi -L; sleep infinity"]
+          resources:
+            claims:
+              - name: mig
+      resourceClaims:
+        - name: mig
+          resourceClaimTemplateName: small
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule

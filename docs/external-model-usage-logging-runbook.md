@@ -53,11 +53,12 @@ Step 6（`ExternalModel` / `MaaSModelRef` Ready）。
 
 ```bash
 bash scripts/maas-key.sh discover
-bash scripts/maas-key.sh create --name ci-key --subscription llama32-fp8-free --env-file .env.local
-source .env.local      # 取得 MAAS_API_KEY
+bash scripts/maas-key.sh create --name ci-key --subscription llama32-fp8-free
+# 將回應印出的 sk-oai-... 填入（只顯示一次）
+export MAAS_API_KEY='sk-oai-...'
 ```
 
-判據：`create` 回應 201、印出 key 並寫入 `.env.local`。
+判據：`create` 回應 201 並印出 key（只顯示一次）；自行記下或立刻存入 Secret。
 
 ---
 

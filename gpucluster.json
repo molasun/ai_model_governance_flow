@@ -1,0 +1,23 @@
+{
+  "apiVersion": "nvidia.com/v1alpha1",
+  "kind": "GPUCluster",
+  "metadata": {
+    "name": "gpu-cluster"
+  },
+  "spec": {
+    "draDriver": {
+      "computeDomains": {
+        "enabled": true
+      },
+      "featureGates": {
+        "DynamicMIG": true
+      }
+    },
+    "dcgm": {
+      "enabled": false
+    },
+    "dcgmExporter": {
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# DRA / DynamicMIG 測試資源（資料面）
+#
+# 前置：DRA 已啟用（GPUCluster／NVIDIADriver ready）且 DynamicMIG=true，
+#       詳見 platform-config/gpu/README.md 與 scripts/gpu/enable-dra.sh。
+# deployments 的 replicas 預設為 0；套用後依 README 的驗證步驟 scale。
+resources:
+  - namespace.yaml
+  - resourceclaimtemplate-small.yaml
+  - deployment-small.yaml
+  - resourceclaimtemplate-big.yaml
+  - deployment-big.yaml

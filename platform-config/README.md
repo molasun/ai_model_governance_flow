@@ -64,10 +64,14 @@ platform-config/
 │       │   └── rhoai-3.6/datasciencecluster.yaml  # DSC v3：aiHub／data.featureStore
 │       ├── odh-dashboard-config.yaml # Dashboard 開關（modelAsService/genAiStudio）
 │       └── hardwareprofile.yaml      # gpu profile（本專案新建，帶 managed-by label）
-└── observability/                    # Phase 7 選配：觀測性（詳見該目錄 README）
-    ├── 01-usage-logging/             # MinIO + minio-secret + LokiStack usage
-    ├── 02-telemetry/                 # 參考用（maas-controller 依 tenant 自動建立）
-    └── 03-limitador-redis/           # 選配：Limitador 的 Redis 持久化
+├── observability/                    # Phase 7 選配：觀測性（詳見該目錄 README）
+│   ├── 01-usage-logging/             # MinIO + minio-secret + LokiStack usage
+│   ├── 02-telemetry/                 # 參考用（maas-controller 依 tenant 自動建立）
+│   └── 03-limitador-redis/           # 選配：Limitador 的 Redis 持久化
+└── gpu/                              # GPU 前置（NFD）與 DRA／DynamicMIG 測試
+    ├── README.md                     # DRA 測試步驟與逐步驗證流程
+    ├── 01-nfd/                       # NodeFeatureDiscovery nfd-instance（需 NFD Operator）
+    └── dra/                          # dra-sample：ResourceClaimTemplate + Deployment（replicas 0）
 ```
 
 ## metallb 階段與依賴
@@ -233,6 +237,21 @@ MaaS API     → namespace: redhat-ai-gateway-infra（基礎設施 ns）
   bash scripts/install_observe.sh --with-limitador-redis
   ```
 - MinIO 預設 `auto`（沿用 `module/00-minio`）；LokiStack 的 `storageClassName` 預設取叢集 default SC。
+
+## GPU／DRA 測試（`gpu/`）
+
+> 選配，與 MaaS 主鏈路無依賴。完整前置、套用與逐步驗證見 [`gpu/README.md`](gpu/README.md)。
+
+- `gpu/01-nfd/`：`NodeFeatureDiscovery nfd-instance`（前置：NFD Operator 已安裝於 `openshift-nfd`）
+- `gpu/dra/`：`dra-sample` namespace 的 `ResourceClaimTemplate`／Deployment（`small` 1g.16gb、`big` 2g.32gb，replicas 預設 0）
+- DRA 啟用由 `bash scripts/gpu/enable-dra.sh` 處理；測試資源以 `oc apply -k platform-config/gpu/dra` 套用；逐步驗證流程見 [`gpu/README.md`](gpu/README.md#4-逐步驗證流程)。
+
+```bash
+oc apply -k platform-config/gpu/01-nfd
+bash scripts/gpu/enable-dra.sh --dry-run
+bash scripts/gpu/enable-dra.sh
+oc apply -k platform-config/gpu/dra
+```
 
 ## 選配：多 Gateway（`gateway-extra/`）
 

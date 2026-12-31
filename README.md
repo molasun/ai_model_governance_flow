@@ -80,6 +80,7 @@ flowchart LR
 | [`docs/maas-api.md`](docs/maas-api.md) | MaaS API 實測表面（端點、schema、錯誤碼） |
 | [`models/_schema.md`](models/_schema.md) | 模型設定檔規格（三種模式、欄位、驗證規則） |
 | [`platform-config/README.md`](platform-config/README.md) | 各模組的安裝順序與依賴 |
+| [`platform-config/gpu/README.md`](platform-config/gpu/README.md) | **GPU / DRA**：NFD、DynamicMIG 與 DRA 測試資源的逐步驗證 |
 | [`scripts/README.md`](scripts/README.md) | 腳本用法與參數 |
 
 ## 目前進度
@@ -128,8 +129,9 @@ bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
   --policy models/policies/opt-125m-sim.yaml --server <api> --token <tkn>
 
-# 6. 取得使用者 API key 後呼叫
-bash scripts/maas-key.sh create --name my-key --subscription opt-125m-sim-free --env-file .env.local
+# 6. 取得使用者 API key 後呼叫（create 回應只顯示一次 key）
+bash scripts/maas-key.sh create --name my-key --subscription opt-125m-sim-free
+bash scripts/maas-key.sh test --model opt-125m-sim --namespace llm --key sk-oai-...
 ```
 
 ### 三階段 Pipeline 入口

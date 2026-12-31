@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 階段 01：Node Feature Discovery CR（需 NFD Operator 已安裝於 openshift-nfd）
+# 完成判據：NodeFeatureDiscovery nfd-instance Available=True
+resources:
+  - nodefeaturediscovery.yaml

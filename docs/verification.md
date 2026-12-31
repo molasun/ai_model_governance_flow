@@ -297,7 +297,9 @@ oc run probe-metrics -n redhat-ods-monitoring --rm -i --restart=Never \
 # 模型
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml --dry-run $API
 bash scripts/maas-key.sh discover
-bash scripts/maas-key.sh create --name t --subscription opt-125m-sim-free --env-file .env.local
+bash scripts/maas-key.sh create --name t --subscription opt-125m-sim-free
+# 將回應印出的 sk-oai-... 填入（只顯示一次）
+export MAAS_API_KEY='sk-oai-...'
 
 # 治理
 curl -sk -o /dev/null -w '%{http_code}\n' "$MODEL_URL/v1/chat/completions" ...   # 401

@@ -28,6 +28,11 @@
 | `check-registry.sh` | 從 Pipeline 命名空間檢查 Registry 的 DNS/TCP/TLS/HTTP 四層可達性 | Registry Route |
 | `verify-model-endpoint.sh` | 驗證已部署模型的 `/v1/models` 與 chat 是否回非空內容 | 模型 Route／MaaS |
 | `gpu-cluster-precheck.sh` | GPU 叢集部署前的唯讀能力檢查（GPU/KServe/MaaS/Gateway/儲存） | GPU 叢集 |
+| `gpu/create-gpu-machineset.sh` | 複製現有 worker MachineSet 建立 AWS GPU MachineSet（測試用） | [`platform-config/gpu/README.md`](../platform-config/gpu/README.md) |
+| `gpu/enable-dra.sh` | 以 GPUCluster／NVIDIADriver 啟用 NVIDIA DRA 模式（需 NFD、無 ClusterPolicy） | [`platform-config/gpu/README.md`](../platform-config/gpu/README.md) |
+
+> GPU／DRA 的完整操作順序（GPU 節點 → NFD CR → DRA 啟用 → `dra-sample` 測試驗證）統一收納在
+> [`platform-config/gpu/README.md`](../platform-config/gpu/README.md)，`scripts/gpu/` 只放可執行腳本。
 | `refresh-evalhub-token.sh` | 重建 GATE2 用的 EvalHub token Secret，並打一次 API 驗證 | `evalhub-token` Secret |
 | `inventory.sh` | 唯讀盤點 MaaS 治理鏈路的 operator / pod / PV / 容量 | 全叢集 |
 | `cleanup-runs.sh` | 清理累積的 PipelineRun 與 S3 run artifacts（有安全防護） | `modelops-pipelines` + S3 |
@@ -97,6 +102,12 @@ bash scripts/install_gateway.sh
 bash scripts/install_maas.sh --dsc-profile rhoai-3.6
 # RHOAI 3.5 請改用：bash scripts/install_maas.sh --dsc-profile rhoai-3.5
 
+# 4.5 部署模擬模型（只建立 LLMInferenceService；MaaS 註冊由後續流程處理）
+#    先決條件：步驟 4 已完成（DSC 的 kserve／MaaS CRD 與 Gateway 已就緒）
+oc apply -f models/deploy/examples/simulator/namespace.yaml
+oc apply -k models/deploy/examples/simulator
+oc get llminferenceservice opt-125m-sim -n llm    # 等 Ready=True
+
 # 5.（選用）治理資料面：與 MaaS 平台無依賴關係，可單獨安裝
 bash scripts/install_minio.sh            # 只有 mlflow 需要它（無版本參數）
 bash scripts/install_model_registry.sh --dsc-profile rhoai-3.6
@@ -110,15 +121,19 @@ bash scripts/install_evalhub.sh          # 3.5／3.6 相同（trustyai）；DSC 
 bash scripts/install_observe.sh                          # LokiStack（usage logging）
 bash scripts/install_observe.sh --with-limitador-redis   # 另加 Limitador 的 Redis 持久化（需 Kuadrant 已就緒）
 
-# 7.（L3）模型註冊：三種模式共用同一條治理路徑（不需版本參數）
+# 7.（L3）MaaS 模型註冊：三種模式共用同一條治理路徑（不需版本參數）
+#    若模型已由 4.5 以 deploy 範例部署，這一步改用你的「只建立 MaaS 資源」註冊流程；
+#    install_model.sh 則會依 models/simulated/opt-125m.yaml 一次完成模型部署 + MaaS 註冊
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
   --policy models/policies/opt-125m-sim.yaml --dry-run      # 先看渲染結果 + server-side 驗證
 bash scripts/install_model.sh --file models/simulated/opt-125m.yaml \
   --policy models/policies/opt-125m-sim.yaml --server <api> --token <tkn>
 
 # 8. 取得使用者 API key（MaaS 簽發、綁訂閱）
-bash scripts/maas-key.sh create --name my-key --subscription opt-125m-sim-free \
-  --env-file .env.local
+#    回應會印出 <key>（只顯示一次），直接帶入 test 的 --key
+bash scripts/maas-key.sh create --name my-key --subscription opt-125m-sim-free
+bash scripts/maas-key.sh test-unauth --model opt-125m-sim --namespace llm
+bash scripts/maas-key.sh test --model opt-125m-sim --namespace llm --key <key>
 
 # 9. 回收
 bash scripts/uninstall_model.sh --file models/simulated/opt-125m.yaml \
@@ -286,9 +301,18 @@ bash scripts/install_observe.sh --with-dsci-monitoring   # DSCI metrics/traces �
 bash scripts/install_observe.sh --with-limitador-redis   # 另加 Redis + patch Limitador（需 Kuadrant）
 bash scripts/install_observe.sh --dry-run
 bash scripts/install_observe.sh --server https://api.x:6443 --token <tkn> --insecure
+
+# 最完整（後端 + 指標 + 日誌 + Limitador Redis 持久化）
+# 前置：loki-operator／COO／tempo／otel 已安裝，且 Kuadrant（install_gateway.sh）已就緒
+bash scripts/install_observe.sh \
+  --with-dsci-monitoring --with-telemetry --with-usage-logging --with-limitador-redis
 ```
 
-- 階段與 `--upto` 對應見腳本 header；以下只說明各開關的重點行為。
+> **最完整開通提示**：四個 `--with-*` 全開成本最高；`--with-dsci-monitoring` 會拉起
+> MonitoringStack／Thanos／Perses／tracing，若 COO 是 1.5.7+ 需先確認
+> `persesdashboard-editor-role` 已綁定（見 `platform-config/observability/README.md`）。
+> 只想先驗證 usage logging，用第一行預設命令即可；有自訂 SC 時再加 `--storage-class <sc>`。
+> 階段與 `--upto` 對應見腳本 header；以下只說明各開關的重點行為。
 
 **各步驟重點**
 
@@ -504,13 +528,13 @@ MaaS API key 的查詢與自動建立（取代手動點 Dashboard）。端點全
 
 ```bash
 bash scripts/maas-key.sh discover
-bash scripts/maas-key.sh create --name ci-key --subscription opt-125m-sim-free \
-  --expires-in 30d --env-file .env.local
+bash scripts/maas-key.sh create --name ci-key --subscription opt-125m-sim-free
+bash scripts/maas-key.sh test --model opt-125m-sim --namespace llm --key sk-oai-...
 bash scripts/maas-key.sh revoke --id <id>
 ```
 
-**已知限制**：`expirationDate` / `expiresAt` 都會被伺服器忽略，一律套用上限 90 天；
-腳本會在建立後比對要求值與回應值，不符時印 `[WARN]`。
+**已知限制**：`create` 回應中的 key 只顯示一次，請自行保存或立刻寫入 Secret；
+建立時無法指定有效期，伺服器一律套用上限 90 天。
 
 ## 共同的認證方式（強制）
 

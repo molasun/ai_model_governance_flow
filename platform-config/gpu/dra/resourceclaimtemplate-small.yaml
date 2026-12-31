@@ -1,0 +1,19 @@
+# small：每個 Pod 申請一個 1g.16gb MIG 分割（DynamicMIG 依 demand 建立）
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: small
+  namespace: dra-sample
+  labels:
+    app: small
+    app.kubernetes.io/part-of: ai-model-governance-flow
+spec:
+  spec:
+    devices:
+      requests:
+        - name: mig
+          exactly:
+            deviceClassName: mig.nvidia.com
+            selectors:
+              - cel:
+                  expression: "device.attributes['gpu.nvidia.com'].profile == '1g.16gb'"

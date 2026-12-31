@@ -296,8 +296,9 @@ bash scripts/install_observe.sh --dry-run                # 只印動作
 bash scripts/install_observe.sh \
   --storage-class ocs-external-storagecluster-ceph-rbd    # 覆寫 LokiStack 的 SC（預設取叢集 default）
 
-# 常見組合：完整開通（後端 + 指標 + 日誌）
-bash scripts/install_observe.sh --with-dsci-monitoring --with-telemetry --with-usage-logging
+# 最完整開通（後端 + 指標 + 日誌 + Limitador Redis；需 Kuadrant 已就緒）
+bash scripts/install_observe.sh \
+  --with-dsci-monitoring --with-telemetry --with-usage-logging --with-limitador-redis
 ```
 
 **一鍵用法重點**

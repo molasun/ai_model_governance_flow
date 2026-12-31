@@ -53,14 +53,12 @@ bash scripts/maas-key.sh test-unauth --model opt-125m-sim --via-pod
 # 帶 key → 200
 bash scripts/maas-key.sh create \
   --name k2 \
-  --subscription opt-125m-sim-basic \
-  --env-file .env.local
-
-source .env.local
+  --subscription opt-125m-sim-basic
+# 將回應印出的 sk-oai-... 填入（只顯示一次）
 
 bash scripts/maas-key.sh test \
   --model opt-125m-sim \
-  --key "$MAAS_API_KEY" \
+  --key sk-oai-... \
   --via-pod
 ```
 
